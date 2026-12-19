@@ -5504,6 +5504,8 @@ private:
         if (ephemeral_guard_) disk_->touch(dm);
         slots_[cur_] = Slot{};
         e_.reset();
+        std::fprintf(stderr, "strata-poly: [instr] restore_from_disk enter P=%lld entry=%llu cur=%zu\n",
+                     (long long) dm.tokens, (unsigned long long) dm.entry_id, slots_.size());
 
         DiskRestoreResult res;
         std::string err;

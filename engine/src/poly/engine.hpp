@@ -1290,8 +1290,6 @@ protected:
     void prefetch_layer_cold_experts(int il) const;
     std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
     void win_release_cold_layer_pages(int il) const;
-    void wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
-                             const char* what) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -2684,7 +2682,6 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
-    void* ev_wddm_kick_ = nullptr;                ///< polled via cudaEventQuery during Windows WDDM prefill waits
     void* ev_slot_free_[2] = {};                  ///< stage_ring: marks the last read of each half of the buffer
     void* ev_slot_ready_[2] = {};                 ///< stage_ring: marks the copy that filled each half
     size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for

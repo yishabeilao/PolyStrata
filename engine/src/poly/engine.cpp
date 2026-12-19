@@ -11,7 +11,6 @@
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
-#include "wddm_runtime_floor.hpp"
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
@@ -1648,9 +1647,9 @@ Engine::~Engine() {
             vram_physical_reader().store(nullptr, std::memory_order_relaxed);
     }
     for (void* p : host_allocs_) cudaFreeHost(p);
-    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_wddm_kick_, ev_slot_free_[0], ev_slot_free_[1],
-                    ev_slot_ready_[0], ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_,
-                    ev_hr_alt_, ev_saved_, ev_bell_})
+    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
+                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_hr_alt_, ev_saved_,
+                    ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -2096,19 +2095,15 @@ VramBudgetConfig Engine::vram_budget_config() const {
     //     Explicit --vram-reserve-mib or tight host RAM honors the full reserve; otherwise half (min 128 MiB).
     //   - reserve_bytes (shrink floor): `keep / 2` (min 64 MiB), so only genuine external VRAM pressure shrinks
     //     the expert cache.
-    WddmRuntimeMarginInput margin_in{};
-    margin_in.wddm_small_gpu = wddm_small_gpu_;
-    margin_in.wddm_cliff_cap = wddm_cliff_cap_;
-    margin_in.vram_physical = vram_physical_;
-    margin_in.pool_claimed = pool_on_ && pool_claimed_;
-    margin_in.ram_tight = ram_tight_;
-    margin_in.explicit_reserve = opt_.vram_reserve_mib >= 0;
-    margin_in.batch_on = opt_.batch > 0;
-    margin_in.reserve_mib = reserve_mib_;
-    margin_in.rec_room_mib = rec_room_mib_;
-    const WddmRuntimeMargins margins = compute_wddm_runtime_margins(margin_in);
-    const int keep_mib = margins.keep_mib;
-    int shrink_mib = margins.shrink_mib;
+    const bool full_keep = (opt_.vram_reserve_mib >= 0 || ram_tight_ || (wddm_small_gpu_ && opt_.batch > 0));
+    int base_keep_mib = full_keep ? std::max(reserve_mib_, 0) : std::max(reserve_mib_ / 2, 128);
+    if (wddm_cliff_cap_ > 0 && opt_.vram_reserve_mib < 0) {
+        // wddm_cliff_cap_ is already the proven non-collapsed ceiling below the WDDM contention cliff;
+        // avoid double-counting the full startup reserve below it.
+        base_keep_mib = std::min(base_keep_mib, opt_.batch > 0 ? 192 : 128);
+    }
+    const int keep_mib = std::max(base_keep_mib + rec_room_mib_, 0);
+    int shrink_mib = std::max(keep_mib / 2, (wddm_small_gpu_ && opt_.batch > 0 && wddm_cliff_cap_ == 0) ? 192 : 64);
     if (pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0) {
         // Explicit --vram-reserve-mib with --vram-pool sets the load-time margin outside the pool
         // (CUDA context, cuBLAS workspace, graph captures, desktop). At runtime only enforce the
@@ -11811,8 +11806,8 @@ void Engine::alloc() {
         if (!opt_.metal_balanced)
 #endif
             ensure_stage();
-        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_wddm_kick_, &ev_slot_free_[0],
-                         &ev_slot_free_[1], &ev_slot_ready_[0], &ev_slot_ready_[1]}) {
+        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_slot_free_[0], &ev_slot_free_[1],
+                         &ev_slot_ready_[0], &ev_slot_ready_[1]}) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             *e = ev;
@@ -12051,6 +12046,7 @@ void Engine::save_last(uint8_t* dst) {
 }
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
+    std::fprintf(stderr, "strata-poly: [instr] load_state pos=%lld\n", (long long) pos);
     full_graph_synced_ = false;
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
@@ -16808,27 +16804,6 @@ void Engine::win_release_cold_layer_pages(int il) const {
         drop_pages);
 #else
     (void) il;
-#endif
-}
-
-void Engine::wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
-                                 const char* what) const {
-    if (done.load(std::memory_order_acquire)) return;
-#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-    const bool can_kick = ev_wddm_kick_ != nullptr && st_ != nullptr;
-    if (can_kick) ck(cudaEventRecord((cudaEvent_t) ev_wddm_kick_, cs(st_)), what);
-    wait_with_periodic_kick(
-        m, cv, done, can_kick ? std::chrono::milliseconds(4) : std::chrono::milliseconds(0), [&]() -> KickTick {
-            const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_wddm_kick_);
-            if (q == cudaSuccess) return KickTick::Done;
-            if (q == cudaErrorNotReady) return KickTick::Continue;
-            ck(q, what);
-            return KickTick::Done;
-        });
-#else
-    (void) what;
-    std::unique_lock<std::mutex> lk(m);
-    cv.wait(lk, [&] { return done.load(std::memory_order_acquire); });
 #endif
 }
 
@@ -22430,25 +22405,21 @@ void Engine::run(const int32_t* tokens, int n) {
     int v = 0;
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     // Single-pack batched prefills (e.g. 512-1024 token slices under --batch 2) also route across nearly all
-    // cold experts per layer: overlap sequential read_ahead() of layer il+1 with periodic cudaEventQuery WDDM
-    // kicks while waiting, and release finished layer's cold working set pages just like Engine::read().
+    // cold experts per layer: overlap sequential read_ahead() of layer il+1 and release finished layer's cold
+    // working set pages just like Engine::read().
     const bool win_run_ahead =
         !in_read_ && n >= 256 && mmq_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
-    struct WinRunAhead {
-        std::mutex m;
-        std::condition_variable cv;
-        std::atomic<bool> cancel{false};
-        std::atomic<bool> done{true};
-        std::jthread thr;
-        int il = -1;
-        void cancel_and_join() {
+    std::atomic<bool> win_run_cancel{false};
+    std::jthread win_run_thread;
+    int win_run_il = -1;
+    struct WinRunAheadGuard {
+        std::atomic<bool>& cancel;
+        std::jthread& thr;
+        ~WinRunAheadGuard() {
             cancel.store(true, std::memory_order_relaxed);
             if (thr.joinable()) thr.join();
-            done.store(true, std::memory_order_release);
-            il = -1;
         }
-        ~WinRunAhead() { cancel_and_join(); }
-    } win_run;
+    } win_run_guard{win_run_cancel, win_run_thread};
 #endif
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         if (eval_abort_ && v > 0 && !(*eval_abort_)(v, visits)) {
@@ -22463,40 +22434,32 @@ void Engine::run(const int32_t* tokens, int n) {
         Layer& L = layers_[(size_t) il];
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         if (win_run_ahead && il < n_layer_ && L.moe && batched(L, n)) {
-            if (win_run.il == il) {
-                wddm_wait_with_kick(win_run.m, win_run.cv, win_run.done, "WDDM prefill sync");
-                if (win_run.thr.joinable()) win_run.thr.join();
-                win_run.il = -1;
+            if (win_run_il == il) {
+                if (win_run_thread.joinable()) win_run_thread.join();
+                win_run_il = -1;
             } else {
-                win_run.cancel_and_join();
-                win_run.cancel.store(false, std::memory_order_relaxed);
+                if (win_run_thread.joinable()) {
+                    win_run_cancel.store(true, std::memory_order_relaxed);
+                    win_run_thread.join();
+                    win_run_cancel.store(false, std::memory_order_relaxed);
+                    win_run_il = -1;
+                }
                 const auto cur_spans = win_cold_expert_spans(il);
-                for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_run.cancel);
+                for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_run_cancel);
             }
             const int lim = std::min(hi_, n_layer_);
             for (int next_il = il + 1; next_il < lim; ++next_il) {
                 if (!layers_[(size_t) next_il].moe) continue;
                 auto next_spans = win_cold_expert_spans(next_il);
                 if (!next_spans.empty()) {
-                    win_run.cancel.store(false, std::memory_order_relaxed);
-                    win_run.done.store(false, std::memory_order_release);
-                    win_run.il = next_il;
-                    win_run.thr = std::jthread([spans = std::move(next_spans), model = gg_.get(), &win_run]() {
-                        struct SignalDone {
-                            WinRunAhead& w;
-                            ~SignalDone() {
-                                {
-                                    std::lock_guard<std::mutex> lk(w.m);
-                                    w.done.store(true, std::memory_order_release);
-                                }
-                                w.cv.notify_all();
+                    win_run_il = next_il;
+                    win_run_thread = std::jthread(
+                        [spans = std::move(next_spans), model = gg_.get(), &win_run_cancel]() {
+                            for (const auto& [p, bytes] : spans) {
+                                if (win_run_cancel.load(std::memory_order_relaxed)) break;
+                                read_ahead_cancellable(p, bytes, *model, win_run_cancel);
                             }
-                        } sig{win_run};
-                        for (const auto& [p, bytes] : spans) {
-                            if (win_run.cancel.load(std::memory_order_relaxed)) break;
-                            read_ahead_cancellable(p, bytes, *model, win_run.cancel);
-                        }
-                    });
+                        });
                 }
                 break;
             }
@@ -25734,25 +25697,21 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     // On Windows with offloaded cold experts, mmap page faults during stage() read at ~100-350 MB/s (32 KiB
     // random faults across 16 threads). Overlap sequential 8 MiB ReadFile warm-up (read_ahead_cancellable()) of
-    // layer il+1 behind layer il's multi-pack GPU compute with periodic cudaEventQuery WDDM kicks while waiting,
-    // then VirtualUnlock layer il's non-kept cold pages back to Windows Standby RAM so working set stays bounded.
+    // layer il+1 behind layer il's multi-pack GPU compute, then VirtualUnlock layer il's non-kept cold pages back
+    // to Windows Standby RAM so working set never blows past host RAM or evicts hot decode experts.
     const bool win_layer_ahead =
         (n_packs >= 2) && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
-    struct WinLayerAhead {
-        std::mutex m;
-        std::condition_variable cv;
-        std::atomic<bool> cancel{false};
-        std::atomic<bool> done{true};
-        std::jthread thr;
-        int il = -1;
-        void cancel_and_join() {
+    std::atomic<bool> win_ahead_cancel{false};
+    std::jthread win_ahead_thread;
+    int win_ahead_il = -1;
+    struct WinAheadGuard {
+        std::atomic<bool>& cancel;
+        std::jthread& thr;
+        ~WinAheadGuard() {
             cancel.store(true, std::memory_order_relaxed);
             if (thr.joinable()) thr.join();
-            done.store(true, std::memory_order_release);
-            il = -1;
         }
-        ~WinLayerAhead() { cancel_and_join(); }
-    } win_ahead;
+    } win_ahead_guard{win_ahead_cancel, win_ahead_thread};
 #endif
     try {
         for (int k = 0; k < turns; ++k) {
@@ -25771,40 +25730,32 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
             if (win_layer_ahead && il < n_layer_ && layers_[(size_t) il].moe) {
-                if (win_ahead.il == il) {
-                    wddm_wait_with_kick(win_ahead.m, win_ahead.cv, win_ahead.done, "WDDM prefill sync");
-                    if (win_ahead.thr.joinable()) win_ahead.thr.join();
-                    win_ahead.il = -1;
+                if (win_ahead_il == il) {
+                    if (win_ahead_thread.joinable()) win_ahead_thread.join();
+                    win_ahead_il = -1;
                 } else {
-                    win_ahead.cancel_and_join();
-                    win_ahead.cancel.store(false, std::memory_order_relaxed);
+                    if (win_ahead_thread.joinable()) {
+                        win_ahead_cancel.store(true, std::memory_order_relaxed);
+                        win_ahead_thread.join();
+                        win_ahead_cancel.store(false, std::memory_order_relaxed);
+                        win_ahead_il = -1;
+                    }
                     const auto cur_spans = win_cold_expert_spans(il);
-                    for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_ahead.cancel);
+                    for (const auto& [p, bytes] : cur_spans) read_ahead_cancellable(p, bytes, *gg_, win_ahead_cancel);
                 }
                 const int lim = std::min(hi_, n_layer_);
                 for (int next_il = il + 1; next_il < lim; ++next_il) {
                     if (!layers_[(size_t) next_il].moe) continue;
                     auto next_spans = win_cold_expert_spans(next_il);
                     if (!next_spans.empty()) {
-                        win_ahead.cancel.store(false, std::memory_order_relaxed);
-                        win_ahead.done.store(false, std::memory_order_release);
-                        win_ahead.il = next_il;
-                        win_ahead.thr = std::jthread([spans = std::move(next_spans), model = gg_.get(), &win_ahead]() {
-                            struct SignalDone {
-                                WinLayerAhead& w;
-                                ~SignalDone() {
-                                    {
-                                        std::lock_guard<std::mutex> lk(w.m);
-                                        w.done.store(true, std::memory_order_release);
-                                    }
-                                    w.cv.notify_all();
+                        win_ahead_il = next_il;
+                        win_ahead_thread = std::jthread(
+                            [spans = std::move(next_spans), model = gg_.get(), &win_ahead_cancel]() {
+                                for (const auto& [p, bytes] : spans) {
+                                    if (win_ahead_cancel.load(std::memory_order_relaxed)) break;
+                                    read_ahead_cancellable(p, bytes, *model, win_ahead_cancel);
                                 }
-                            } sig{win_ahead};
-                            for (const auto& [p, bytes] : spans) {
-                                if (win_ahead.cancel.load(std::memory_order_relaxed)) break;
-                                read_ahead_cancellable(p, bytes, *model, win_ahead.cancel);
-                            }
-                        });
+                            });
                     }
                     break;
                 }
