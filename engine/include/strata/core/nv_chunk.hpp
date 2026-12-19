@@ -38,9 +38,12 @@ inline int64_t nv_chunk_ceiling_for_vram(const char* env, bool defaults026, uint
     return nv_chunk_ceiling(env, defaults026);
 }
 
-/// Compute capability 8.0 and up, and 7.0 (Volta, measured, see above).  Turing (7.5) and Pascal (6.x) were not measured: they keep 8192.
+/// Compute capability 8.0 and up, 7.5 (Turing, RTX 20 cards with more than 16.5 GiB; the VRAM guard below
+/// keeps 8-11 GB Turing cards at 8192) and 7.0 (Volta, measured, see above).  Pascal (6.x) was not measured: it keeps 8192.
 /// `min_major` / `min_minor`: the lowest compute capability among the visible cards (the lowest minor of the lowest major).
-inline bool nv_chunk_card_ok(int min_major, int min_minor) noexcept { return min_major >= 8 || (min_major == 7 && min_minor == 0); }
+inline bool nv_chunk_card_ok(int min_major, int min_minor) noexcept {
+    return min_major >= 8 || (min_major == 7 && (min_minor == 0 || min_minor == 5));
+}
 
 /// The RAM guard steps the ceiling down when the extra loan does not fit: 32768 -> 16384 -> 8192.
 inline int64_t nv_chunk_step_down(int64_t ceiling) noexcept { return ceiling > 16384 ? 16384 : 8192; }
