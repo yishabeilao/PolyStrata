@@ -12046,7 +12046,6 @@ void Engine::save_last(uint8_t* dst) {
 }
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
-    std::fprintf(stderr, "strata-poly: [instr] load_state pos=%lld\n", (long long) pos);
     full_graph_synced_ = false;
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);

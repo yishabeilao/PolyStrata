@@ -6138,12 +6138,6 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
         const int top_blocks = qsa_top_blocks(B.idx_block);
         const int max_blocks = at ? (room(n) / B.idx_block) : (int) ((pos + n) / B.idx_block);
-        {   // [instr] QSA scoring bound (rate-limited)
-            static std::atomic<int> qsa_log_hits{0};
-            if (qsa_log_hits++ < 24)
-                std::fprintf(stderr, "strata-poly: [instr] qsa bound: pos+n=%lld idx_block=%d max_blocks=%d top_blocks=%d at=%d\n",
-                             (long long) (pos + n), B.idx_block, max_blocks, top_blocks, at ? 1 : 0);
-        }
         const size_t hq = (size_t) n_head_ * head_dim_;
         const size_t iq = (size_t) idx_heads_ * idx_dim_;
         int q_chunk = at ? n : std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
@@ -10298,13 +10292,11 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
             df2_warm_tokens_ = 0;
         }
     }
-    std::fprintf(stderr, "strata-poly: [instr] restore_extra_only pos=%lld basin=%d\n",
-                 (long long) pos, basinkv_cur() ? 1 : 0);
     if (BasinKvPool* pool = basinkv_cur()) {
         pool->truncate_all((int32_t) pos, st_);
         return;
     }
-    {   // [instr-fix] invalidate residual rows at/above the restored position: rows beyond
+    {   // [fix] invalidate residual rows at/above the restored position: rows beyond
         // `pos` still hold the previous conversation's KV (reset() does not clear them) and
         // attention can route into that stale content. Clear q4 / quantized-8 rows and the
         // QSA indexer keys. VMM-safe: stepwise, stopping at the first unmapped stretch.
@@ -10314,7 +10306,6 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
         for (const CacheSlot& S : slots_) {
             const Block& B = blocks_[(size_t) S.il];
             if (S.k_q4) {
-                int64_t cleared_rows = 0;
                 for (int64_t r = pos; r < opt_.max_context; ) {
                     const int64_t m = std::min<int64_t>(opt_.max_context - r, 256);
                     if (cudaMemsetAsync((uint8_t*) S.k_q4 + (size_t) r * q4_row, 0, (size_t) m * q4_row, cs(st_)) != cudaSuccess)
@@ -10322,34 +10313,25 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                     cudaMemsetAsync((uint8_t*) S.v_q4 + (size_t) r * q4_row, 0, (size_t) m * q4_row, cs(st_));
                     cudaMemsetAsync((uint8_t*) S.k_codes + (size_t) r * kv_stride, 0, (size_t) m * kv_stride, cs(st_));
                     cudaMemsetAsync((uint8_t*) S.v_codes + (size_t) r * kv_stride, 0, (size_t) m * kv_stride, cs(st_));
-                    cudaMemsetAsync((uint8_t*) S.k_scales + (size_t) r * nb, 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
-                    cudaMemsetAsync((uint8_t*) S.v_scales + (size_t) r * nb, 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
-                    cleared_rows += m;
+                    cudaMemsetAsync((uint8_t*) S.k_scales + (size_t) r * nb * sizeof(uint16_t), 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
+                    cudaMemsetAsync((uint8_t*) S.v_scales + (size_t) r * nb * sizeof(uint16_t), 0, (size_t) m * nb * sizeof(uint16_t), cs(st_));
                     r += m;
                 }
                 cudaGetLastError();
                 ck(cudaStreamSynchronize(cs(st_)), "clear stale rows sync");
-                if (cleared_rows)
-                    std::fprintf(stderr, "strata-poly: [instr] cleared stale kv rows [%lld..%lld) slot il=%d\n",
-                                 (long long) pos, (long long) (pos + cleared_rows), S.il);
             }
             if (S.idx_pool && B.idx_block > 0) {
                 const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
                 const int64_t first_stale = (pos + B.idx_block - 1) / B.idx_block;
                 if (first_stale < (int64_t) qsa_blocks) {
-                    int64_t cleared = 0;
                     for (int64_t b = first_stale; b < (int64_t) qsa_blocks; ) {
                         const int64_t n = std::min<int64_t>((int64_t) qsa_blocks - b, 512);
                         if (cudaMemsetAsync((void*) (S.idx_pool + (size_t) b * (size_t) idx_dim_), 0,
                                             (size_t) n * (size_t) idx_dim_ * sizeof(float), cs(st_)) != cudaSuccess)
                             break;
-                        cleared += n;
                         b += n;
                     }
                     cudaGetLastError();
-                    if (cleared)
-                        std::fprintf(stderr, "strata-poly: [instr] cleared stale idx keys blocks[%lld..%lld) of %zu, slot il=%d\n",
-                                     (long long) first_stale, (long long) (first_stale + cleared), qsa_blocks, S.il);
                 }
             }
         }
@@ -10403,8 +10385,7 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
 
 void Qwen4::sync_hot_ring(int64_t pos) {
     const int ring = kv_ring();
-    if (ring <= 0) { std::fprintf(stderr, "strata-poly: [instr] sync_hot_ring pos=%lld ring=0 skip\n", (long long) pos); return; }
-    std::fprintf(stderr, "strata-poly: [instr] sync_hot_ring pos=%lld ring=%d\n", (long long) pos, ring);
+    if (ring <= 0) return;
     // The ring is rebuilt for a state that was rewound (load_extra()) or a layout that changed: cells older than the ring may have been
     // rewritten since a block that holds them was cached.
     if (hostkv_on()) hk_clear_all();
@@ -10684,7 +10665,6 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 }
 
 void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-    const uint8_t* const instr_src0 = src;   // [instr] entry base for probe verification
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     qsa_mc_clear();
@@ -10742,34 +10722,19 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
                 std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
             } else {
-                ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows k_q4");
                 dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
                                  B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;
-                ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
+                ck(cudaMemcpyAsync((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice, cs(st_)),
+                   "load rows v_q4");
                 dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
                                  B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
                 src += all;
             }
         }
         if (ring == 0) ck(cudaStreamSynchronize(cs(st_)), "load rows q4 unpack");
-        std::fprintf(stderr, "strata-poly: [instr] load_card_rows q4: from=%lld count=%lld first=%lld n=%lld ring=%d\n",
-                     (long long) from, (long long) count, (long long) first, (long long) n, ring);
-        {   // [instr] probe: verify GPU write-back of row 840 K (first q4 slot) against the source buffer
-            const CacheSlot* pb = nullptr;
-            for (const CacheSlot& B : slots_) if (B.k_q4) { pb = &B; break; }
-            if (pb && n > 0 && first <= 840 && 840 < first + n) {
-                const int pstride = n_kv_ * head_dim_;
-                const int pnb = pstride / 32;
-                const size_t prow = (size_t) pnb * sizeof(block_q4_0);
-                uint8_t gk[32] = {0};
-                ck(cudaMemcpy(gk, (const uint8_t*) pb->k_q4 + (size_t) 840 * prow, 32, cudaMemcpyDeviceToHost), "instr probe k");
-                const uint8_t* want = instr_src0 + (size_t) (840 - from) * prow;
-                const bool same = std::memcmp(gk, want, 32) == 0;
-                std::fprintf(stderr, "strata-poly: [instr] probe row840 k_q4: gpu=%02x%02x%02x%02x src=%02x%02x%02x%02x same=%d\n",
-                             gk[0], gk[1], gk[2], gk[3], want[0], want[1], want[2], want[3], (int) same);
-            }
-        }
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         const size_t crow = (size_t) n_kv_ * head_dim_;
         const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
