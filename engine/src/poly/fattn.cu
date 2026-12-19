@@ -43,14 +43,17 @@ int grid(long long n, int per) { return (int) ((n + per - 1) / per); }
 
 #if !defined(STRATA_POLY_OWN)
 // The launch's shape and shared memory as ggml_cuda_flash_attn_ext_mma_f16_case() works them out, for the
-// current card.  Ampere or later: on Turing the kernel has no 64-column tile.
+// current card.  Ampere or later, plus Turing (sm_75) for the 64-column, GQA 8, D 256 tile: the
+// Turing kernel table has that entry and fattn_mma.cuh's m16n8k8 body compiles it, with nstages = 0
+// (Turing has no cp.async).  See llama.cpp #28761 for the Turing tile measurements.
 template <int Group>
 Setup make_setup(int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
     constexpr int kCols1 = kCols / Group, kCols2 = Group;
     const auto kKernel = flash_attn_ext_f16<kD, kD, kCols1, kCols2, false, false, false>;
     Setup r;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) return r;
+    const bool turing_tile = turing_mma_available(cc) && Group == 8;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !(ampere_mma_available(cc) || turing_tile)) return r;
     const int nthreads = ggml_cuda_fattn_mma_get_nthreads(kD, kD, kCols, cc);
     const int nbatch_K2 = ggml_cuda_fattn_mma_get_nbatch_K2(kD, kD, kCols, cc);
     const int nbatch_V2 = ggml_cuda_fattn_mma_get_nbatch_V2(kD, kD, kCols, cc);
