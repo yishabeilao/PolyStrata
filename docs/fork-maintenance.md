@@ -16,7 +16,7 @@
 
 ### 1. 当前生产基线（上游合入 #902 之前）
 
-- 生产构建基线 = 本 fork 分支 `pengbin/engine-disk-restore`（当前 tip `d9079c3e3`，含 `19ba08fc4` 官方 main 基点 + 串台清场/长尾修复 `be24120c0`、`6e96b5f77` + 文档提交）。
+- 生产构建基线 = 本 fork 分支 `pengbin/engine-disk-restore`（本补充提交前 tip `d9079c3e3`，含 `19ba08fc4` 官方 main 基点 + 串台清场/长尾修复 `be24120c0`、`6e96b5f77` + 文档提交；`d9079c3e3` 之后的提交仅改文档，不影响 exe）。
 - 现生产 exe `E:\LLM\polystrata\PolyStrata\terminal\engine-poly\strata-poly.exe`（SHA-256 `203cf31b03ebbd37…`，139,985,408 字节）就是由该分支代码构建，**当前无换装动作**。
 - 上游 `#902` 合入前，不以官方 `main` 替换生产构建；上游 `main` 新提交只作为待评估输入。
 
