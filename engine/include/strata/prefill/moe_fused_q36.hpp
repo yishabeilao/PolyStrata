@@ -38,6 +38,9 @@ bool native_layer_ext(int gu_type, int d_type);
 /// Launches (of experts_native / experts_native_ext) that took the unstaged 64-row kernel because the weight-staging check failed (an expert blob not in device memory, or an odd
 /// address / row / offset): 0 in every default configuration.  This copy's own count (moe_fused_iq.hpp's is the original copy's).  For the GPU test.
 int staged_blob_fallbacks();
+/// Whether the current device and build set up the weight-staging kernels (CUDA sm_80+ with cp.async): false on Turing (no staging instance: its kernels load the
+/// weights with plain copies) and in a HIP build; staged_blob_fallbacks() stays 0 there.  For the GPU test.
+bool staging_kernels();
 void experts_native_ext(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                         const int32_t* src, void* ha, float* dm, void* stream);
 #endif

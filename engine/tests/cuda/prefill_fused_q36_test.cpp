@@ -13,7 +13,7 @@
 // paths, the grouping checked and a sample of rows against the reference.  --no-ref, --no-timing, --only=NAME, --chunks=A,B,
 // --host-blobs=N [--expect-fallback | --expect-no-fallback] (the first N experts' blobs in host memory: the weight-staging check fails for the launches that hold one and they take the
 // unstaged kernel, same output bits; timing part, use with --no-ref).
-// Exit 77 without a CUDA device of sm_80 or newer.
+// Exit 77 without a CUDA device of sm_80 or newer (or sm_75 with STRATA_PF_FUSED_SM75=1: the Turing set of TUNE-0216).
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
@@ -585,7 +585,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     if (g_host_blobs > 0) {
         const int fbk = fq::staged_blob_fallbacks();
         std::printf("  host blobs (first %d experts): %d launches took the unstaged kernel (the staging check failed; no process exit)\n", g_host_blobs, fbk);
-        if (g_expect_fallback > 0 && fbk == 0) throw std::runtime_error(std::string(p.name) + ": --expect-fallback: no launch took the unstaged kernel");
+        if (g_expect_fallback > 0 && fbk == 0) {
+            if (!fq::staging_kernels()) std::printf("  (no weight-staging kernels on this device: the host-blob launch reads the blobs directly, 0 fallbacks expected)\n");
+            else throw std::runtime_error(std::string(p.name) + ": --expect-fallback: no launch took the unstaged kernel");
+        }
         if (g_expect_fallback < 0 && fbk != 0) throw std::runtime_error(std::string(p.name) + ": --expect-no-fallback: a launch took the unstaged kernel");
     }
     // the two int8 paths at the real shape, every tile of the layer (K-quant gate/up pairs: fused against MMQ is information only, see kq_gu)
@@ -617,9 +620,16 @@ int main(int argc, char** argv) {
             }
         }
 #else
-        int major = 0;
+        int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-        if (major < 8) { std::printf("the fused kernels need sm_80 or newer: skipped\n"); return 77; }
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+        // Turing (7.5, STRATA_PF_FUSED_SM75=1): the K-quant / Q8_0 pairs of TUNE-0216 run on its int8 tensor cores (the ctest entry sets the switch)
+        const char* sm75 = std::getenv("STRATA_PF_FUSED_SM75");
+        const bool turing = major == 7 && minor == 5 && sm75 != nullptr && sm75[0] == '1';
+        if (major < 8 && !turing) {
+            std::printf("the fused kernels need sm_80 or newer (or sm_75 with STRATA_PF_FUSED_SM75=1): skipped\n");
+            return 77;
+        }
 #endif
         if (!mmq::built()) std::printf("no MMQ in this build: the pairs are judged by the no-MMQ rule (the int8 model and its ceiling)\n");
         const std::vector<Pair> pairs = {

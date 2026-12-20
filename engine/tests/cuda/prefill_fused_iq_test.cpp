@@ -942,7 +942,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     if (g_host_blobs > 0) {
         const int fbk = fused::staged_blob_fallbacks();
         std::printf("  host blobs (first %d experts): %d launches took the unstaged kernel (the staging check failed; no process exit)\n", g_host_blobs, fbk);
-        if (g_expect_fallback > 0 && fbk == 0) throw std::runtime_error(std::string(p.name) + ": --expect-fallback: no launch took the unstaged kernel");
+        if (g_expect_fallback > 0 && fbk == 0) {
+            if (!fused::staging_kernels()) std::printf("  (no weight-staging kernels on this device: the host-blob launch reads the blobs directly, 0 fallbacks expected)\n");
+            else throw std::runtime_error(std::string(p.name) + ": --expect-fallback: no launch took the unstaged kernel");
+        }
         if (g_expect_fallback < 0 && fbk != 0) throw std::runtime_error(std::string(p.name) + ": --expect-no-fallback: a launch took the unstaged kernel");
     }
     // the two int8 paths at the real shape, every tile of the layer: R9700 rel RMS 1.3-1.9e-4, worst row 2.9e-3-8.3e-3
@@ -1015,6 +1018,10 @@ BitsRun bits_run(const Pair& p, int T, int E, bool host, cudaStream_t s) {
 }
 // every pair's staged runs first (the fallback is sticky for the process), then every pair's unstaged runs
 void bits_staged(const std::vector<Pair>& ps, const std::vector<int>& sizes, int E, cudaStream_t s) {
+    // Turing (STRATA_PF_FUSED_SM75=1) has no weight-staging kernels: both runs use the same plain-copy 128-row kernel, a host blob is read through its host pointer and
+    // staged_blob_fallbacks() stays 0.  The outputs are still compared bit for bit between the device-blob and the host-blob runs.
+    const bool staging = fused::staging_kernels();
+    if (!staging) std::printf("no weight-staging kernels on this device (Turing): the host-blob run reads the blobs directly; staged_blob_fallbacks() stays 0\n");
     std::vector<BitsRun> staged;
     for (const Pair& p : ps)
         for (int T : sizes) staged.push_back(bits_run(p, T, E, false, s));
@@ -1023,7 +1030,8 @@ void bits_staged(const std::vector<Pair>& ps, const std::vector<int>& sizes, int
     for (const Pair& p : ps)
         for (int T : sizes) {
         const BitsRun u = bits_run(p, T, E, true, s);
-        if (fused::staged_blob_fallbacks() == 0) throw std::runtime_error(std::string(p.name) + ": --bits-staged: the host-blob run did not take the unstaged kernel");
+        if (staging && fused::staged_blob_fallbacks() == 0) throw std::runtime_error(std::string(p.name) + ": --bits-staged: the host-blob run did not take the unstaged kernel");
+        if (!staging && fused::staged_blob_fallbacks() != 0) throw std::runtime_error(std::string(p.name) + ": --bits-staged: a fallback was counted on a device without weight-staging kernels");
         const BitsRun& a = staged[idx++];
         int64_t diff = 0, bad = 0, nz = 0;
         for (size_t q = 0; q < (size_t) T * K; ++q) {

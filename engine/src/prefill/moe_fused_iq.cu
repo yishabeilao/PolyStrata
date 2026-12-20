@@ -3386,6 +3386,16 @@ int staged_blob_fallbacks() {
 #endif
 }
 
+// The weight-staging kernels need cp.async (sm_80+): on Turing ASTAGES_DEV is 2 and the same formats run on the 128-row plain-copy instances, so a host-blob launch
+// takes no unstaged fallback there (the blob is read through its host pointer under UVA).
+bool staging_kernels() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    return host_astages() == ASTAGES && !dev_info().t75;
+#endif
+}
+
 bool gfx12_iq2s_default() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_IQ2S");

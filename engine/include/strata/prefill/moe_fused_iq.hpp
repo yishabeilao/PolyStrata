@@ -72,6 +72,10 @@ bool native_wide();
 /// Launches of experts_native that took the unstaged 64-row kernel because the weight-staging check failed (an expert blob not in device memory, or an odd address / row / offset):
 /// 0 in every default configuration; 0 in a HIP build (no staging kernels).  The first such launch logs one line to stderr; the process does not exit.  For the GPU test.
 int staged_blob_fallbacks();
+/// Whether the current device and build set up the weight-staging kernels (CUDA sm_80+ with cp.async): false on Turing (ASTAGES_DEV 2, its kernels load the weights
+/// with plain copies; no staging instance exists) and in a HIP build.  A host-blob launch takes the unstaged fallback only where this is true; elsewhere
+/// staged_blob_fallbacks() stays 0 and the kernels read the blob through its host pointer.  For the GPU test.
+bool staging_kernels();
 /// experts_native() of a WideBatch, on the NT = 256 kernels or the warp-specialized kernel; only when native_wide().
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
