@@ -570,6 +570,7 @@ struct Kvq8 {
     const uint16_t* scales = nullptr;
     size_t rs = 0;
     size_t ss = 0;
+    const int8_t* q4 = nullptr;   ///< V33 q4-only lane: block_q4_0 rows read directly (codes null: rows of kv_heads*(dim/32) 18-byte blocks)
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`

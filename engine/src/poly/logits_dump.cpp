@@ -223,6 +223,8 @@ int main(int argc, char** argv) {
         o.model = argv[1];
         o.max_context = 4096;
         o.draft = false;
+        if (const char* q4v = std::getenv("STRATA_POLY_Q4_ONLY_KV"); q4v && *q4v)
+            (void) strata::core::parse_q4_only_kv_mode(q4v, o.q4_only_kv);  // V33 grayscale: off|auto|on (same env as main.cpp)
 
         std::vector<int32_t> prompt, decode;
         std::string out = ".", format = "bin";

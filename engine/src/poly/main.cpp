@@ -9353,6 +9353,10 @@ void usage() {
                  "                         (with the default-on fused kernels rolled back; see docs). Not with --kv-resident or --basinkv\n"
                  "  --kv-block-stage-above N  with --kv-block-cache: cut the cache only when a prompt ends at N tokens or more\n"
                  "                         (default 1024; 0 = never stage: the block cache is used from the start)\n"
+                 "  --q4-only-kv MODE      V33 grayscale switch: off (default), auto (q4-only when --max-context <= 256K;\n"
+                 "                         >256K falls back to q4+q8), on (force; env STRATA_POLY_Q4_ONLY_KV=off|auto|on).\n"
+                 "                         q4-only KV lane drops the resident Q8 shadow; unsupported layouts/kernels fall\n"
+                 "                         back to q4+q8 with a log. bare --q4-only-kv = on\n"
                  "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
                  "                         inkling2, CUDA/HIP/Metal; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
                  "                         offloads full history to pinned RAM with GPU block summary index\n"
@@ -9757,6 +9761,12 @@ int main(int argc, char** argv) {
     }
 #endif
     Options o;
+    if (const char* v = std::getenv("STRATA_POLY_Q4_ONLY_KV"); v && *v) {   // V33 grayscale: off|auto|on (0/1 kept)
+        if (strata::core::parse_q4_only_kv_mode(v, o.q4_only_kv))
+            ;
+        else
+            std::fprintf(stderr, "strata-poly: STRATA_POLY_Q4_ONLY_KV=%s: expected off, auto, or on\n", v);
+    }
     CacheFlags cache;
     bool prompt_cache_every_explicit = false;
 #if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
@@ -10026,6 +10036,20 @@ int main(int argc, char** argv) {
             kv_block_stage_arg = (int) n;
         }
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
+        else if (a == "--q4-only-kv" || a.rfind("--q4-only-kv=", 0) == 0) {
+            // V33 grayscale switch: off (default) | auto (q4-only when --max-context <= 256K, else q4+q8) | on (force).
+            const char* mv = a == "--q4-only-kv" ? nullptr : a.c_str() + strlen("--q4-only-kv=");
+            if (!mv && i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
+                strata::core::Q4OnlyKvMode probe;
+                if (strata::core::parse_q4_only_kv_mode(argv[i + 1], probe)) mv = argv[++i];
+            }
+            strata::core::Q4OnlyKvMode mode = strata::core::Q4OnlyKvMode::On;   // bare --q4-only-kv keeps the old opt-in behavior
+            if (mv && !strata::core::parse_q4_only_kv_mode(mv, mode)) {
+                std::fprintf(stderr, "strata-poly: --q4-only-kv expects off, auto, or on (got '%s')\n", mv);
+                return 2;
+            }
+            o.q4_only_kv = mode;
+        }
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") o.basinkv_index = val();

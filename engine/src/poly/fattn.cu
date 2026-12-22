@@ -43,14 +43,17 @@ int grid(long long n, int per) { return (int) ((n + per - 1) / per); }
 
 #if !defined(STRATA_POLY_OWN)
 // The launch's shape and shared memory as ggml_cuda_flash_attn_ext_mma_f16_case() works them out, for the
-// current card.  Ampere or later: on Turing the kernel has no 64-column tile.
+// current card.  Ampere or later, plus Turing (sm_75) for the 64-column, GQA 8, D 256 tile: the
+// Turing kernel table has that entry and fattn_mma.cuh's m16n8k8 body compiles it, with nstages = 0
+// (Turing has no cp.async).  See llama.cpp #28761 for the Turing tile measurements.
 template <int Group>
 Setup make_setup(int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
     constexpr int kCols1 = kCols / Group, kCols2 = Group;
     const auto kKernel = flash_attn_ext_f16<kD, kD, kCols1, kCols2, false, false, false>;
     Setup r;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !ampere_mma_available(cc)) return r;
+    const bool turing_tile = turing_mma_available(cc) && Group == 8;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !(ampere_mma_available(cc) || turing_tile)) return r;
     const int nthreads = ggml_cuda_fattn_mma_get_nthreads(kD, kD, kCols, cc);
     const int nbatch_K2 = ggml_cuda_fattn_mma_get_nbatch_K2(kD, kD, kCols, cc);
     const int nbatch_V2 = ggml_cuda_fattn_mma_get_nbatch_V2(kD, kD, kCols, cc);
@@ -168,6 +171,25 @@ __global__ void dequant_kernel(const int8_t* __restrict__ codes, const uint16_t*
     out[size_t(r) * width + i] = x;
 }
 
+// V33 q4-only: rows [row, row + valid) of a block_q4_0 cache as the same fp16 values its Q8 shadow would hold
+// ((nibble - 8) times the fp16 scale), and zeros on to `blockIdx.y`'s last row.  A q4_0 cache row is
+// kv_heads * (dim / 32) 18-byte blocks, packed back to back.
+__global__ void dequant_q4_kernel(const int8_t* __restrict__ q4, half* __restrict__ out, int width, long long row,
+                                  int valid) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const int r = blockIdx.y;
+    half x = __float2half(0.0f);
+    if (r < valid) {
+        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(q4) +
+                                size_t(row + r) * size_t(width >> 5) + size_t(i >> 5);
+        const int nib = (blk->qs[i & 15] >> ((i & 16) ? 4 : 0)) & 0xF;
+        // Same conversion as dequant_kernel() above (raw half bits -> float): the values equal what the Q8 shadow holds.
+        x = __float2half((float) (nib - 8) * __half2float(__ushort_as_half(blk->d)));
+    }
+    out[size_t(r) * width + i] = x;
+}
+
 // rows [row, row + valid) of a native unrotated NVFP4-G16 cache as exact IEEE FP16, and zeros on to `blockIdx.y`'s
 // last row. One thread per 16-element sub-block; every finite E2M1 * UE4M3 product has 0.0 rounding error in FP16.
 __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ src, half* __restrict__ out, int kv_heads, int dim,
@@ -276,6 +298,9 @@ bool run(const float* q, Kvq8 kq8, Kvq8 vq8, const half* keys, const half* vals,
             const int bdim = total_subs <= 32 ? 32 : 64;
             dequant_nvfp4_kernel<<<dim3(grid(total_subs, bdim), nk), bdim, 0, s>>>(knv4, kw, kv_heads, dim, k0, (int) m);
             dequant_nvfp4_kernel<<<dim3(grid(total_subs, bdim), nk), bdim, 0, s>>>(vnv4, vw, kv_heads, dim, k0, (int) m);
+        } else if (!keys && kq8.q4 && vq8.q4 && !kq8.codes && !vq8.codes) {
+            dequant_q4_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(kq8.q4, kw, width, k0, (int) m);
+            dequant_q4_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(vq8.q4, vw, width, k0, (int) m);
         } else {
             dequant_kernel<<<dim3(grid(width, 256), nk), 256, 0, s>>>(kq8.codes, kq8.scales, keys, kw, width, k0,
                                                                       (int) m, kq8.rs ? kq8.rs : size_t(width));
@@ -665,7 +690,9 @@ bool fattn_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_floa
 
 bool fattn_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, float* out, int dim, int n_head, int kv_heads,
               float scale, float* scratch, size_t scratch_floats, void* stream) {
-    return kq8.codes && vq8.codes &&
+    const bool via_codes = kq8.codes && vq8.codes;
+    const bool via_q4 = !kq8.codes && !vq8.codes && kq8.q4 && vq8.q4;   // V33 q4-only: read the q4_0 rows directly
+    return (via_codes || via_q4) &&
            (n_head == 16 * kv_heads
                 ? run<16>(q, kq8, vq8, nullptr, nullptr, pos, n, out, dim, n_head, kv_heads, scale, scratch,
                           scratch_floats, stream)

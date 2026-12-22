@@ -1269,6 +1269,18 @@ q4_kv_compact_all_layers_kernel(const Q4KvCompactLayer* __restrict__ layers, int
                 }
             }
         }
+    } else if (kv_mode == 4) {
+        // Q4_0 without the Q8 shadow (q4-only KV): raw block_q4_0 rows [pos, nb]
+        const size_t nb = stride >> 5;
+        if ((size_t) tid >= nb) return;
+        block_q4_0* kq = static_cast<block_q4_0*>(L.k_q4);
+        block_q4_0* vq = static_cast<block_q4_0*>(L.v_q4);
+        for (int step = 1; step < n_keep; ++step) {
+            const int src = (int) path.idx[step];
+            if (src == step) continue;
+            kq[(size_t) (pos0 + step) * nb + tid] = kq[(size_t) (pos0 + src) * nb + tid];
+            vq[(size_t) (pos0 + step) * nb + tid] = vq[(size_t) (pos0 + src) * nb + tid];
+        }
     } else if (kv_mode == 2) {
         // NVFP4: bytes per row computed on host
         const size_t row_b = nvfp4_row_b;
@@ -1808,6 +1820,16 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
     if constexpr (IS_Q8) {
         const size_t cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
         const size_t ss = cs >> 5;
+        if (kq8.codes == nullptr && kq8.q4 != nullptr) {
+            // V33 q4-only: read the block_q4_0 row directly (V33 KVBC: the row is a ring / block-cache cell)
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(kq8.q4) +
+                                 ((row * n_kv + (size_t) kvh) * (dim >> 5) + (d0 >> 5)) * 18;
+            const float sc = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+            const int hi = (d0 & 16) ? 4 : 0, qb = d0 & 15;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) out8[j] = float(((blk[2 + qb + j] >> hi) & 0xF) - 8) * sc;
+            return;
+        }
         const int8_t* cp = kq8.codes + row * cs + (size_t) kvh * dim + d0;
         const float sc = __half2float(__ushort_as_half(kq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d0 >> 5)]));
         const uint2 raw = *reinterpret_cast<const uint2*>(cp);
@@ -1833,6 +1855,13 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t 
     if constexpr (IS_Q8) {
         const size_t cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
         const size_t ss = cs >> 5;
+        if (vq8.codes == nullptr && vq8.q4 != nullptr) {
+            const uint8_t* blk = reinterpret_cast<const uint8_t*>(vq8.q4) +
+                                 ((row * n_kv + (size_t) kvh) * (dim >> 5) + (d >> 5)) * 18;
+            const float sc = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+            const int b = blk[2 + (d & 15)];
+            return float(((b >> ((d & 16) ? 4 : 0)) & 0xF) - 8) * sc;
+        }
         const int8_t code = vq8.codes[row * cs + (size_t) kvh * dim + d];
         const float sc = __half2float(__ushort_as_half(vq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d >> 5)]));
         return float(code) * sc;
@@ -5271,7 +5300,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
     if (rows <= 0) return;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-    if (q4_qsa_v3_enabled() &&
+    if (q4_qsa_v3_enabled() && kq8.q4 == nullptr && vq8.q4 == nullptr &&
         q4_qsa_attend_v3(q, keys, vals, kq8, vq8, nullptr, nullptr, sel_ids, sel_cap, sel_count,
                          out, part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring, stream)) {
         return;
@@ -5286,7 +5315,8 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
-    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    // V33 q4-only: the q4 kernels (IS_Q8 instances) read block_q4_0 rows directly when codes is null and q4 is set
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr) || (kq8.q4 != nullptr && vq8.q4 != nullptr);
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = (size_t) rows * n_head * n_chunks * dim;
     const size_t ml_floats = (size_t) rows * n_head * n_chunks;

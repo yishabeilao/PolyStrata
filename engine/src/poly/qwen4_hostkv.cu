@@ -419,7 +419,32 @@ __global__ void hk_q4_store_chunked_kernel(const block_q4_0* __restrict__ stage_
 
 __global__ void hk_set_epoch_kernel(uint32_t* d_epoch, uint32_t val) { *d_epoch = val; }
 
+// V33 q4-only KVBC: the Q4_0 row goes to the pinned mirror at its cell and, raw, into the Q4 ring at cell % ring.
+__global__ void hk_q4_store_raw_kernel(const block_q4_0* __restrict__ stage_k, const block_q4_0* __restrict__ stage_v, const long long* at,
+                                       long long pos_host, int ring, int kvw, uint8_t* k_q4, uint8_t* v_q4, uint8_t* h_k_q4,
+                                       uint8_t* h_v_q4) {
+    const long long cell = (at ? *at : pos_host) + blockIdx.x;
+    const size_t r = (size_t) (cell % ring);
+    const size_t q4row = (size_t) (kvw / 32) * sizeof(block_q4_0);
+    for (int w = 0; w < 2; ++w) {
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(w == 0 ? stage_k : stage_v) + (size_t) blockIdx.x * q4row;
+        uint8_t* host = (w == 0 ? h_k_q4 : h_v_q4) + (size_t) cell * q4row;
+        uint8_t* ringd = (w == 0 ? k_q4 : v_q4) + r * q4row;
+        for (int i = threadIdx.x; i < (int) q4row; i += blockDim.x) {
+            host[i] = src[i];
+            ringd[i] = src[i];
+        }
+    }
+}
+
 }  // namespace
+
+void q4_hk_q4_store_raw(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows,
+                        int ring, int kvw, uint8_t* k_q4, uint8_t* v_q4, uint8_t* h_k_q4, uint8_t* h_v_q4, void* stream) {
+    if (rows <= 0) return;
+    hk_q4_store_raw_kernel<<<rows, 128, 0, cs(stream)>>>(stage_k, stage_v, at, pos, ring, kvw, k_q4, v_q4, h_k_q4, h_v_q4);
+    checked("hk_q4_store_raw");
+}
 
 void q4_hk_q4_store(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows, int ring,
                     int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales, uint8_t* h_k_q4,
@@ -572,6 +597,10 @@ void q4_hk_mirror_chunked(const Q4HkSharedLayer&, const long long*, long long, i
 }
 void q4_hk_q4_store_chunked(const block_q4_0*, const block_q4_0*, const long long*, long long, int, int, int, int,
                             int8_t*, uint16_t*, int8_t*, uint16_t*, uint8_t* const*, uint8_t* const*, void*) {
+    throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
+}
+void q4_hk_q4_store_raw(const block_q4_0*, const block_q4_0*, const long long*, long long, int, int, int, uint8_t*, uint8_t*,
+                        uint8_t*, uint8_t*, void*) {
     throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
 }
 void q4_hk_set_epoch(uint32_t*, uint32_t, void*) {
