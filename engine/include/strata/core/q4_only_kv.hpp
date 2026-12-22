@@ -34,9 +34,10 @@ constexpr uint64_t q4_kv_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
 // Grayscale switch: off (default, disabled), auto (q4-only when the configured context limit is <= 256K,
 // otherwise q4+q8 so long-context traffic keeps its decode speed), on (force the q4-only lane).
 enum class Q4OnlyKvMode : uint8_t { Off = 0, Auto = 1, On = 2 };
-constexpr int64_t q4_only_auto_max_context = 262144;   // 256K tokens
-constexpr bool q4_only_auto_eligible(int64_t max_context) {
-    return max_context > 0 && max_context <= q4_only_auto_max_context;
+// auto = q4-only for every context by default; an optional configured cap (0 = unlimited) can gate long contexts.
+constexpr bool q4_only_auto_eligible(int64_t max_context, int64_t cap = 0) {
+    if (cap <= 0) return true;
+    return max_context > 0 && max_context <= cap;
 }
 inline bool parse_q4_only_kv_mode(const char* text, Q4OnlyKvMode& out) {
     if (!text) return false;

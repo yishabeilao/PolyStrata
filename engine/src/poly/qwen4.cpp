@@ -2715,15 +2715,16 @@ void Qwen4::alloc_caches() {
     const bool q4_auto = q4mode == core::Q4OnlyKvMode::Auto;
     bool q4_wanted = q4mode != core::Q4OnlyKvMode::Off;
     if (q4_auto) {
-        if (!core::q4_only_auto_eligible(opt_.max_context)) {
+        if (!core::q4_only_auto_eligible(opt_.max_context, opt_.q4_only_kv_max_context)) {
             q4_only_kv_fallback_ = true;
             q4_wanted = false;
-            std::fprintf(stderr, "strata-poly: q4-only KV auto: max_context=%lld > %lld (256K), falling back to "
+            std::fprintf(stderr, "strata-poly: q4-only KV auto: max_context=%lld > configured cap %lld, falling back to "
                                  "q4+q8 (Q8 shadow stays resident)\n",
-                         (long long) opt_.max_context, (long long) core::q4_only_auto_max_context);
+                         (long long) opt_.max_context, (long long) opt_.q4_only_kv_max_context);
         } else {
-            std::fprintf(stderr, "strata-poly: q4-only KV auto: max_context=%lld <= %lld (256K), q4-only lane eligible\n",
-                         (long long) opt_.max_context, (long long) core::q4_only_auto_max_context);
+            std::fprintf(stderr, "strata-poly: q4-only KV auto: max_context=%lld, cap=%lld (%s), q4-only lane eligible\n",
+                         (long long) opt_.max_context, (long long) opt_.q4_only_kv_max_context,
+                         opt_.q4_only_kv_max_context <= 0 ? "unlimited" : "configured");
         }
     }
     if (q4_wanted) {

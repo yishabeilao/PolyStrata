@@ -9353,10 +9353,11 @@ void usage() {
                  "                         (with the default-on fused kernels rolled back; see docs). Not with --kv-resident or --basinkv\n"
                  "  --kv-block-stage-above N  with --kv-block-cache: cut the cache only when a prompt ends at N tokens or more\n"
                  "                         (default 1024; 0 = never stage: the block cache is used from the start)\n"
-                 "  --q4-only-kv MODE      V33 grayscale switch: off (default), auto (q4-only when --max-context <= 256K;\n"
-                 "                         >256K falls back to q4+q8), on (force; env STRATA_POLY_Q4_ONLY_KV=off|auto|on).\n"
+                 "  --q4-only-kv MODE      V33 grayscale switch: off (default), auto (q4-only for all contexts unless\n"
+                 "                         --q4-only-kv-max-context is set), on (force; env STRATA_POLY_Q4_ONLY_KV=off|auto|on).\n"
                  "                         q4-only KV lane drops the resident Q8 shadow; unsupported layouts/kernels fall\n"
                  "                         back to q4+q8 with a log. bare --q4-only-kv = on\n"
+                 "  --q4-only-kv-max-context N  optional auto cap in tokens (default 0 = unlimited; >0 falls back to q4+q8 above N)\n"
                  "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
                  "                         inkling2, CUDA/HIP/Metal; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
                  "                         offloads full history to pinned RAM with GPU block summary index\n"
@@ -9968,6 +9969,8 @@ int main(int argc, char** argv) {
         }
 #endif
         else if (a == "--max-context") o.max_context = std::atoi(val());
+        else if (a == "--q4-only-kv-max-context") o.q4_only_kv_max_context = std::atoll(val());
+        else if (a.rfind("--q4-only-kv-max-context=", 0) == 0) o.q4_only_kv_max_context = std::atoll(a.c_str() + strlen("--q4-only-kv-max-context="));
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--max-vram-mib") {
