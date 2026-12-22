@@ -19850,13 +19850,31 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                 }
                 cudaGetLastError();
                 ck(cudaStreamSynchronize(cs(st_)), "clear stale rows sync");
-                if (S.h_k_q4 && S.h_v_q4 && pos < opt_.max_context) {
-                    // KVBC/host-KV restore: the pinned host mirror keeps absolute rows up to max_context;
-                    // stale rows at/above pos are read by host-KV lookups just like the device rows above.
-                    const size_t stale_bytes = (size_t) (opt_.max_context - pos) * q4_row;
-                    std::memset((uint8_t*) S.h_k_q4 + (size_t) pos * q4_row, 0, stale_bytes);
-                    std::memset((uint8_t*) S.h_v_q4 + (size_t) pos * q4_row, 0, stale_bytes);
-                }
+            }
+            // Host mirrors are allocated independently of the device rows (e.g. Q4 ring with
+            // --q4-only-kv off has h_k_q4/h_v_q4 but no S.k_q4), so clear them outside if (S.k_q4).
+            if (pos < opt_.max_context && (S.h_k_q4 || S.h_v_q4 || S.h_k_nvfp4 || S.h_v_nvfp4 ||
+                                           S.h_k_codes || S.h_v_codes || S.h_keys || S.h_vals)) {
+                ck(cudaStreamSynchronize(cs(st_)), "clear stale host mirror sync");
+                const size_t full = (size_t) opt_.max_context;
+                const size_t stale_rows = full - (size_t) pos;
+                auto clear_host = [&](void* p, size_t row_bytes) {
+                    if (p && row_bytes) std::memset((uint8_t*) p + (size_t) pos * row_bytes, 0, stale_rows * row_bytes);
+                };
+                const size_t codes_row = (size_t) kv_stride;
+                const size_t scales_row = (size_t) nb * sizeof(uint16_t);
+                const size_t kv16_row = (size_t) kv_stride * sizeof(uint16_t);
+                const size_t nvfp4_row = nvfp4_kv() ? (size_t) nvfp4_row_bytes() : 0;
+                clear_host(S.h_k_q4, q4_row);
+                clear_host(S.h_v_q4, q4_row);
+                clear_host(S.h_k_nvfp4, nvfp4_row);
+                clear_host(S.h_v_nvfp4, nvfp4_row);
+                clear_host(S.h_k_codes, codes_row);
+                clear_host(S.h_v_codes, codes_row);
+                clear_host(S.h_k_scales, scales_row);
+                clear_host(S.h_v_scales, scales_row);
+                clear_host(S.h_keys, kv16_row);
+                clear_host(S.h_vals, kv16_row);
             }
             if (S.idx_pool && B.idx_block > 0) {
                 const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);

@@ -889,8 +889,9 @@ struct Session {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
         mtp_window = strata::poly::Engine::resolve_mtp_window(
             req_mtp_window, most, kBlockWindow, is_qwen4, engine.is_pre_sm80());
-        // #818 gates the Qwen4 wide window off pre-SM80. Keep auto mode adaptive instead: short requests
-        // stay at kBlockWindow, long requests may use the wide window and fall back when acceptance drops.
+        // #818 gates the Qwen4 wide window off pre-SM80. Keep auto mode adaptive instead (intentionally
+        // independent of the q4-only KV mode; explicit --mtp-window 4/8 always stays fixed): short
+        // requests stay at kBlockWindow, long requests may use the wide window and fall back when acceptance drops.
         mtp_window_dynamic = req_mtp_window <= 0 && is_qwen4 && engine.is_pre_sm80() &&
                              most > kBlockWindow && mtp_window == kBlockWindow;
         leviathan = lev;
@@ -2576,24 +2577,24 @@ struct Session {
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
-                if (use_mtp_cum && !use.lookup && ask) {
-                    guesses.observe_mtp(use.t - 1, right);
-                    if (mtp_dynamic_can_wide && block_window > kBlockWindow && use.t > 1) {
-                        dyn_mtp_offered += use.t - 1;
-                        dyn_mtp_accepted += right;
-                        // Low accept rate on a wide window makes verify cost dominate; drop to the stable
-                        // window 4 for the rest of this request (hysteresis: 16 drafts before deciding).
-                        if (dyn_mtp_offered >= 16 && dyn_mtp_accepted * 4 < dyn_mtp_offered * 3) {
-                            const int from_window = block_window;
-                            block_window = kBlockWindow;
-                            use_mtp_cum = !engine.guesses_at_once() &&
-                                          (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
-                            std::fprintf(stderr,
-                                         "strata-poly: dynamic MTP window %d->%d (acceptance %.2f over %d drafts)\n",
-                                         from_window, block_window,
-                                         (double) dyn_mtp_accepted / dyn_mtp_offered, dyn_mtp_offered);
-                            std::fflush(stderr);
-                        }
+                if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
+                if (mtp_dynamic_can_wide && block_window > kBlockWindow && use.t > 1 && !use.lookup && ask) {
+                    // Count acceptance independently of the mtp_cum policy switch so a forced CUM=0
+                    // still falls back from the wide dynamic window when acceptance is low.
+                    dyn_mtp_offered += use.t - 1;
+                    dyn_mtp_accepted += right;
+                    // Low accept rate on a wide window makes verify cost dominate; drop to the stable
+                    // window 4 for the rest of this request (hysteresis: 16 drafts before deciding).
+                    if (dyn_mtp_offered >= 16 && dyn_mtp_accepted * 4 < dyn_mtp_offered * 3) {
+                        const int from_window = block_window;
+                        block_window = kBlockWindow;
+                        use_mtp_cum = !engine.guesses_at_once() &&
+                                      (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+                        std::fprintf(stderr,
+                                     "strata-poly: dynamic MTP window %d->%d (acceptance %.2f over %d drafts)\n",
+                                     from_window, block_window,
+                                     (double) dyn_mtp_accepted / dyn_mtp_offered, dyn_mtp_offered);
+                        std::fflush(stderr);
                     }
                 }
                 const double win_round_ms = ms_since(round);
@@ -9832,7 +9833,7 @@ int main(int argc, char** argv) {
                               std::strcmp(v, "off") != 0;
         if (want_stochastic_mtp) want_leviathan = true;
     }
-    int req_mtp_window = -1;   // -1 = auto (8 for Qwen4 when --window>=8, else 4)
+    int req_mtp_window = -1;   // -1 = auto (Qwen4: pre-SM80 dynamic 4/8 by output budget & accept rate, other arch 8 when --window>=8, else 4)
     if (const char* v = std::getenv("STRATA_POLY_MTP_WINDOW"); v && *v) req_mtp_window = std::atoi(v);
     float draw_temp_scale = 0.4f;
     if (const char* v = std::getenv("STRATA_POLY_DRAW_TEMP"); v && *v) {
