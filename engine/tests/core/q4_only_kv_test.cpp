@@ -60,6 +60,8 @@ int main() {
     CHECK(!parse_q4_only_kv_max_context(" 262144", cap));
     CHECK(!parse_q4_only_kv_max_context("", cap));
     CHECK(!parse_q4_only_kv_max_context("99999999999999999999999999", cap));
+    CHECK(parse_q4_only_kv_max_context("9223372036854775807", cap) && cap == INT64_MAX);
+    CHECK(!parse_q4_only_kv_max_context("9223372036854775808", cap));
 
     if (failed == 0) std::printf("q4_only_kv_test: ALL PASSED (512K q8 shadow = %llu B = %.4f GiB)\n",
                                  (unsigned long long) shadow_512k,
