@@ -15,7 +15,9 @@
 // pinned Q4_0 mirror, no Q8 shadow); any other request falls back to q4+q8 with an explicit log.
 
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace strata::core {
@@ -31,8 +33,8 @@ constexpr uint64_t q4_kv_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
     return 2ull * uint64_t(kv_heads) * (head_dim / 32) * 18ull;   // K + V
 }
 
-// Grayscale switch: off (default, disabled), auto (q4-only when the configured context limit is <= 256K,
-// otherwise q4+q8 so long-context traffic keeps its decode speed), on (force the q4-only lane).
+// Grayscale switch: off (default, disabled), auto (q4-only for every context by default; an optional
+// configured cap can gate long contexts), on (force the q4-only lane).
 enum class Q4OnlyKvMode : uint8_t { Off = 0, Auto = 1, On = 2 };
 // auto = q4-only for every context by default; an optional configured cap (0 = unlimited) can gate long contexts.
 constexpr bool q4_only_auto_eligible(int64_t max_context, int64_t cap = 0) {
@@ -49,7 +51,19 @@ inline bool parse_q4_only_kv_mode(const char* text, Q4OnlyKvMode& out) {
     return false;
 }
 
-// One raw block_q4_0 plane row (K or V) is 16-byte aligned for direct/host-KV copies.
+// Strict decimal parser for --q4-only-kv-max-context: digits only, no sign/leading space/trailing chars,
+// no overflow; 0 is the explicit "unlimited" value. Non-numeric or negative input returns false.
+inline bool parse_q4_only_kv_max_context(const char* text, int64_t& out) {
+    if (!text || text[0] < '0' || text[0] > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' || parsed < 0) return false;
+    out = (int64_t) parsed;
+    return true;
+}
+
+// One raw block_q4_0 plane row (K or V) has a 16-byte multiple length for direct/host-KV copies.
 constexpr bool q4_only_q4_plane_rows_aligned(uint32_t kv_heads, uint32_t head_dim) {
     return ((uint64_t(kv_heads) * (head_dim / 32) * 18ull) % 16ull) == 0;
 }
