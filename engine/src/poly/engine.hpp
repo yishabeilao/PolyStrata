@@ -203,8 +203,9 @@ struct Options {
                                   ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
     core::Q4OnlyKvMode q4_only_kv = core::Q4OnlyKvMode::Off;  ///< --q4-only-kv off|auto|on / STRATA_POLY_Q4_ONLY_KV=off|auto|on
-                                  ///< off = default (q4+q8), auto = q4-only when --max-context <= 256K else q4+q8, on = force
+                                  ///< off = default (q4+q8), auto = q4-only for all contexts (optional cap below; default unlimited), on = force
                                   ///< q4-only KV lane (no resident Q8 shadow); falls back to q4+q8 with a log when unsupported
+    int64_t q4_only_kv_max_context = 0;  ///< optional auto cap: 0 = unlimited (auto always q4-only); >0 = fallback q4+q8 above cap
     int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
     int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
     std::string basinkv_index = "quest";    ///< BasinKV GPU block summary index: "quest" or "sphere" (--basinkv-index)

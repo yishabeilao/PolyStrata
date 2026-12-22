@@ -40,10 +40,13 @@ int main() {
     CHECK(parse_q4_only_kv_mode("off", m) && m == Q4OnlyKvMode::Off);
     CHECK(parse_q4_only_kv_mode("1", m) && m == Q4OnlyKvMode::On);
     CHECK(!parse_q4_only_kv_mode("maybe", m));
-    CHECK(q4_only_auto_eligible(131072));
-    CHECK(q4_only_auto_eligible(262144));      // production resident limit = 256K
-    CHECK(!q4_only_auto_eligible(262145));     // just over 256K -> q4+q8 fallback
-    CHECK(!q4_only_auto_eligible(524288));
+    CHECK(q4_only_auto_eligible(131072));          // default auto (no cap): all contexts q4-only
+    CHECK(q4_only_auto_eligible(524288));
+    CHECK(q4_only_auto_eligible(131072, 262144));  // optional configured cap still gates long contexts
+    CHECK(q4_only_auto_eligible(262144, 262144));
+    CHECK(!q4_only_auto_eligible(262145, 262144));
+    CHECK(!q4_only_auto_eligible(524288, 262144));
+    CHECK(!q4_only_auto_eligible(524288, 524288 - 1));
 
     if (failed == 0) std::printf("q4_only_kv_test: ALL PASSED (512K q8 shadow = %llu B = %.4f GiB)\n",
                                  (unsigned long long) shadow_512k,
