@@ -19850,6 +19850,13 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                 }
                 cudaGetLastError();
                 ck(cudaStreamSynchronize(cs(st_)), "clear stale rows sync");
+                if (S.h_k_q4 && S.h_v_q4 && pos < opt_.max_context) {
+                    // KVBC/host-KV restore: the pinned host mirror keeps absolute rows up to max_context;
+                    // stale rows at/above pos are read by host-KV lookups just like the device rows above.
+                    const size_t stale_bytes = (size_t) (opt_.max_context - pos) * q4_row;
+                    std::memset((uint8_t*) S.h_k_q4 + (size_t) pos * q4_row, 0, stale_bytes);
+                    std::memset((uint8_t*) S.h_v_q4 + (size_t) pos * q4_row, 0, stale_bytes);
+                }
             }
             if (S.idx_pool && B.idx_block > 0) {
                 const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);

@@ -33,7 +33,7 @@ int main() {
     CHECK(!q4_only_q4_plane_rows_aligned(1, 64));    // 36 B
     CHECK(q4_only_q4_plane_rows_aligned(4, 64));     // 144 B
 
-    // Grayscale tri-state switch: off (default) / auto (q4-only only when the configured context limit is <= 256K) / on.
+    // Grayscale tri-state switch: off (default) / auto (q4-only for all contexts unless capped) / on.
     Q4OnlyKvMode m = Q4OnlyKvMode::Off;
     CHECK(parse_q4_only_kv_mode("auto", m) && m == Q4OnlyKvMode::Auto);
     CHECK(parse_q4_only_kv_mode("ON", m) && m == Q4OnlyKvMode::On);
@@ -47,6 +47,19 @@ int main() {
     CHECK(!q4_only_auto_eligible(262145, 262144));
     CHECK(!q4_only_auto_eligible(524288, 262144));
     CHECK(!q4_only_auto_eligible(524288, 524288 - 1));
+
+    // Strict --q4-only-kv-max-context parser: valid decimal only; reject sign/space/junk/overflow.
+    int64_t cap = -1;
+    CHECK(parse_q4_only_kv_max_context("0", cap) && cap == 0);
+    CHECK(parse_q4_only_kv_max_context("262144", cap) && cap == 262144);
+    CHECK(parse_q4_only_kv_max_context("524288", cap) && cap == 524288);
+    CHECK(!parse_q4_only_kv_max_context("256k", cap));
+    CHECK(!parse_q4_only_kv_max_context("262144x", cap));
+    CHECK(!parse_q4_only_kv_max_context("-1", cap));
+    CHECK(!parse_q4_only_kv_max_context("+262144", cap));
+    CHECK(!parse_q4_only_kv_max_context(" 262144", cap));
+    CHECK(!parse_q4_only_kv_max_context("", cap));
+    CHECK(!parse_q4_only_kv_max_context("99999999999999999999999999", cap));
 
     if (failed == 0) std::printf("q4_only_kv_test: ALL PASSED (512K q8 shadow = %llu B = %.4f GiB)\n",
                                  (unsigned long long) shadow_512k,
