@@ -1786,7 +1786,11 @@ static __global__ void flash_attn_ext_f16(
 #endif // VOLTA_MMA_AVAILABLE
 
 #if __CUDA_ARCH__ == GGML_CUDA_CC_TURING
-    if (ncols1*ncols2 > 32) {
+    // Turing (sm_75) keeps a 32-column tile in upstream llama.cpp (ggml-org/llama.cpp#28761),
+    // but its config table and the m16n8k8 body below already cover the 64-column tile for
+    // D 256 with 8 query heads a group (Qwen4-35B-A3B: head_count 16, head_count_kv 2).
+    // Other Turing shapes keep the upstream cap.
+    if (ncols1*ncols2 > 32 && !(DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8)) {
         NO_DEVICE_CODE;
         return;
     }

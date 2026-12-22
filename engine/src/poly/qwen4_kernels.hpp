@@ -153,7 +153,7 @@ void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int s
                              int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
 /// Single-launch KV compaction across all attention layers for accepted tree branch `path.idx[0..n_keep-1]`.
-/// kv_mode: 0=FP16, 1=Q8_0, 2=NVFP4, 3=Q4_0.
+/// kv_mode: 0=FP16, 1=Q8_0, 2=NVFP4, 3=Q4_0 (Q8 shadow + raw rows), 4=Q4_0 raw only (q4-only KV, no shadow).
 void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
                               int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
                               Q4CommitPath path, void* stream);
@@ -1041,6 +1041,9 @@ struct Q4HkLayer {
 void q4_hk_q4_store(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows, int ring,
                     int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales, uint8_t* h_k_q4,
                     uint8_t* h_v_q4, void* stream);
+/// V33 q4-only KVBC: as q4_hk_q4_store, but the ring holds raw Q4_0 rows (no Q8 shadow).
+void q4_hk_q4_store_raw(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows,
+                        int ring, int kvw, uint8_t* k_q4, uint8_t* v_q4, uint8_t* h_k_q4, uint8_t* h_v_q4, void* stream);
 
 /// Scratch the layers share (one stream): `mark` has an int per block of the context (zero between calls); `miss_blk` and
 /// `miss_slot` hold `miss_cap` ints; `counters` holds 16 ints, all zero before q4_hk_reset_counters(): see qwen4_hostkv.cu.

@@ -25,6 +25,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "strata/core/q4_only_kv.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -201,6 +202,9 @@ struct Options {
                                   ///< and, when it ends at N tokens or more, its rows are copied to pinned RAM and the cache is cut to the
                                   ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
+    core::Q4OnlyKvMode q4_only_kv = core::Q4OnlyKvMode::Off;  ///< --q4-only-kv off|auto|on / STRATA_POLY_Q4_ONLY_KV=off|auto|on
+                                  ///< off = default (q4+q8), auto = q4-only when --max-context <= 256K else q4+q8, on = force
+                                  ///< q4-only KV lane (no resident Q8 shadow); falls back to q4+q8 with a log when unsupported
     int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
     int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
     std::string basinkv_index = "quest";    ///< BasinKV GPU block summary index: "quest" or "sphere" (--basinkv-index)

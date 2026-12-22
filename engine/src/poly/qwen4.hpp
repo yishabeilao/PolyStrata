@@ -324,6 +324,11 @@ private:
     /// Mutable recurrent / KV / QSA / BasinKV state for one `(layer, pass)` application.
     /// When looping is off (`!loop_on()`), `slots_[il]` corresponds 1:1 with `blocks_[il]`.
     struct CacheSlot {
+        /// V33 prototype: where the Q8 shadow of this slot's Q4_0 rows lives.  The default (and the only state
+        /// this slice reaches) is kResident; kTransient/kNone are reserved for the direct-read q4_0 lane.
+        enum class Q8ShadowState : uint8_t { kResident = 0, kTransient = 1, kNone = 2 };
+        Q8ShadowState q8_shadow_state = Q8ShadowState::kResident;
+
         int il = 0;
         int pass = 0;
         size_t extra_off = 0;      ///< byte offset in extra_bytes() for incomplete raw indexer tail
@@ -430,6 +435,9 @@ private:
                blocks_[(size_t) il].idx_block > 0;
     }
     bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
+    /// V33 prototype: whether the opt-in q4-only KV lane is active (or was requested and fell back to q4+q8).
+    bool q4_only_kv_active() const { return q4_only_kv_active_; }
+    bool q4_only_kv_fallback() const { return q4_only_kv_fallback_; }
     /// The KV formats the block cache serves: Q8_0, Q4_0 (a Q8_0 ring over Q4_0 rows in RAM), FP16 and NVFP4
     bool hk_format() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0 || opt_.kv_format == KvFmt::kFp16 || nvfp4_kv(); }
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
@@ -627,6 +635,10 @@ private:
 
     // PLE geometry & host mmap table
     bool has_ple_ = false;
+    // V33 prototype: q4-only KV lane (--q4-only-kv / STRATA_POLY_Q4_ONLY_KV=1).  active: the Q8 shadow of the
+    // Q4_0 rows is not kept resident; fallback: it was asked for but the layout/kernels are not there, so q4+q8.
+    bool q4_only_kv_active_ = false;
+    bool q4_only_kv_fallback_ = false;
     int ple_layer_ = -1;
     int ple_ngram_ = 3, ple_per_gram_ = 8, ple_n_heads_ = 0, ple_head_dim_ = 0, ple_dim_ = 0;
     int ple_conv_k_ = 4, ple_dil_ = 3, ple_hist_len_ = 9;
