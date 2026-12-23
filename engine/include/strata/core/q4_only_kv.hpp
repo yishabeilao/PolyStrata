@@ -1,22 +1,16 @@
 #pragma once
-// V33 isolation prototype: q4-only KV (drop the resident Q8 shadow rows).
-//
-// With `--kv q4_0` the engine keeps, per attention layer and token:
-//   * the Q4_0 rows (k_q4 / v_q4, block_q4_0 = 18 bytes / 32 values)  -> 576 B (288 K + 288 V)
-//   * a Q8_0 shadow of the same rows (codes + scales, K and V)       -> 1,088 B
-// so the shadow is 11,968 B/token for this model (11 attention layers, 2 KV heads, head_dim 256);
-// at 512K that is 6,274,678,784 B = 5.84 GiB of VRAM that a q4-only lane would release.
-//
-// The arithmetic below is the accounting used by the prototype's tests and report; the
-// layout switch itself lives in Qwen4::alloc_caches() and only turns on for a CUDA build with
-// the direct-read q4_0 attention kernels (kernels.cu attend()/attend_batch(), qwen4.cu
-// q4_qsa_attend) on a supported layout: the whole in-VRAM cache (ring == 0, no KVBC) or the
-// KVBC ring/block cache (--kv-block-cache / --kv-block-stage-above: raw Q4_0 ring rows +
-// pinned Q4_0 mirror, no Q8 shadow); any other request falls back to q4+q8 with an explicit log.
+// V33: q4-only KV (no resident Q8 shadow rows) -- accounting, option parsing and ring helpers.
+// With `--kv q4_0` every attention layer keeps the Q4_0 rows (block_q4_0 = 18 B / 32 values) and,
+// unless the q4-only lane applies, a Q8_0 shadow (codes + scales; 11,968 B/token for this model).
+// The layout switch lives in Qwen4::alloc_caches(): CUDA with the direct-read q4_0 attention
+// kernels on a supported layout (whole in-VRAM cache or KVBC ring/block cache); other requests
+// fall back to q4+q8 with an explicit log.
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -33,14 +27,14 @@ constexpr uint64_t q4_kv_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
     return 2ull * uint64_t(kv_heads) * (head_dim / 32) * 18ull;   // K + V
 }
 
-// Grayscale switch: off (default, disabled), auto (q4-only for every context by default; an optional
-// configured cap can gate long contexts), on (force the q4-only lane).
+// Grayscale switch: off (default), auto (q4-only unless a configured cap excludes long contexts), on (force).
 enum class Q4OnlyKvMode : uint8_t { Off = 0, Auto = 1, On = 2 };
-// auto = q4-only for every context by default; an optional configured cap (0 = unlimited) can gate long contexts.
+
 constexpr bool q4_only_auto_eligible(int64_t max_context, int64_t cap = 0) {
     if (cap <= 0) return true;
     return max_context > 0 && max_context <= cap;
 }
+
 inline bool parse_q4_only_kv_mode(const char* text, Q4OnlyKvMode& out) {
     if (!text) return false;
     std::string v(text);
@@ -51,8 +45,16 @@ inline bool parse_q4_only_kv_mode(const char* text, Q4OnlyKvMode& out) {
     return false;
 }
 
-// Strict decimal parser for --q4-only-kv-max-context: digits only, no sign/leading space/trailing chars,
-// no overflow; 0 is the explicit "unlimited" value. Non-numeric or negative input returns false.
+// Default for Options::q4_only_kv: STRATA_POLY_Q4_ONLY_KV, with the same diagnostic as the CLI option.
+inline Q4OnlyKvMode q4_only_kv_mode_from_env() {
+    const char* v = std::getenv("STRATA_POLY_Q4_ONLY_KV");
+    Q4OnlyKvMode m = Q4OnlyKvMode::Off;
+    if (v && *v && !parse_q4_only_kv_mode(v, m))
+        std::fprintf(stderr, "strata-poly: STRATA_POLY_Q4_ONLY_KV=%s: expected off, auto, or on\n", v);
+    return m;
+}
+
+// Strict decimal parser for --q4-only-kv-max-context: digits only, no sign/space/trailer/overflow; 0 = unlimited.
 inline bool parse_q4_only_kv_max_context(const char* text, int64_t& out) {
     if (!text || text[0] < '0' || text[0] > '9') return false;
     errno = 0;
@@ -70,9 +72,9 @@ constexpr bool q4_only_q4_plane_rows_aligned(uint32_t kv_heads, uint32_t head_di
 
 // Q8_0 shadow: int8 codes + fp16 scales per 32 values, K and V.
 constexpr uint64_t q8_shadow_row_bytes(uint32_t kv_heads, uint32_t head_dim) {
-    const uint64_t codes = uint64_t(kv_heads) * head_dim;          // int8
+    const uint64_t codes = uint64_t(kv_heads) * head_dim;              // int8
     const uint64_t scales = uint64_t(kv_heads) * (head_dim / 32) * 2;  // uint16
-    return 2ull * (codes + scales);                                // K + V
+    return 2ull * (codes + scales);                                    // K + V
 }
 
 // Bytes per token across all attention layers, with or without the resident Q8 shadow.
@@ -85,6 +87,13 @@ constexpr uint64_t kv_bytes_per_token(const Q4OnlyKvGeometry& g, bool with_q8_sh
 // Bytes released at a given context length when the Q8 shadow is not kept resident.
 constexpr uint64_t q8_shadow_bytes_for(uint64_t tokens, const Q4OnlyKvGeometry& g) {
     return tokens * q8_shadow_row_bytes(g.kv_heads, g.head_dim) * g.attn_layers;
+}
+
+// Rows from logical row p (< hi) that stay contiguous in a ring of `ring` cells (ring <= 0: linear cache).
+inline int64_t q4_only_ring_run(int64_t p, int64_t hi, int64_t ring) {
+    if (ring <= 0) return hi - p;
+    const int64_t cell = p % ring;
+    return std::min<int64_t>(hi - p, ring - cell);
 }
 
 }  // namespace strata::core

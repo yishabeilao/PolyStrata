@@ -26,6 +26,7 @@
 #endif
 #include "poly_tree.hpp"
 #include "strata/core/q4_only_kv.hpp"
+#include "mtp_window.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "wddm_hysteresis.hpp"
@@ -231,9 +232,7 @@ struct Options {
                                   ///< and, when it ends at N tokens or more, its rows are copied to pinned RAM and the cache is cut to the
                                   ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
-    core::Q4OnlyKvMode q4_only_kv = core::Q4OnlyKvMode::Off;  ///< --q4-only-kv off|auto|on / STRATA_POLY_Q4_ONLY_KV=off|auto|on
-                                  ///< off = default (q4+q8), auto = q4-only for all contexts (optional cap below; default unlimited), on = force
-                                  ///< q4-only KV lane (no resident Q8 shadow); falls back to q4+q8 with a log when unsupported
+    core::Q4OnlyKvMode q4_only_kv = core::q4_only_kv_mode_from_env();  ///< --q4-only-kv off|auto|on / STRATA_POLY_Q4_ONLY_KV=off|auto|on (default off = q4+q8; auto = q4-only for all contexts; on = force; unsupported falls back with a log)
     int64_t q4_only_kv_max_context = 0;  ///< optional auto cap: 0 = unlimited (auto always q4-only); >0 = fallback q4+q8 above cap
     int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)
     int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)

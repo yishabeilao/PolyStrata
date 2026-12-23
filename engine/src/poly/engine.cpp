@@ -13389,6 +13389,7 @@ float* Engine::seq_state(int s, const float* p) const {
 
 // The buffers of every sequence were asked for in the same order with the same sizes (kv_alloc(), seq_alloc()).
 void* Engine::seq_buf(int s, const void* p) const {
+    if (!p) return nullptr;   // a buffer the cache layout does not use (q4-only KV: no Q8 shadow rows)
     const std::vector<Buf>& to = s == bound_ ? bufs_ : seqs_[(size_t) s].bufs;
     const auto* q = (const uint8_t*) p;
     for (size_t i = 0; i < bufs_.size(); ++i) {

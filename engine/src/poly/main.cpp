@@ -793,7 +793,6 @@ struct Session {
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
-    bool mtp_window_dynamic = false;      // auto pre-SM80 gate: start wide only for long requests, fall back on low acceptance
     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
     bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
     float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2/DMTP draw temperature scale
@@ -884,16 +883,14 @@ struct Session {
         }
     }
 
+    bool mtp_window_dynamic = false;      // auto pre-SM80 gate (set by configure_spec, read by generate); see mtp_window.hpp
     void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
                         bool aimd_lookup, int bm_cap) {
         const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
         mtp_window = strata::poly::Engine::resolve_mtp_window(
             req_mtp_window, most, kBlockWindow, is_qwen4, engine.is_pre_sm80());
-        // #818 gates the Qwen4 wide window off pre-SM80. Keep auto mode adaptive instead (intentionally
-        // independent of the q4-only KV mode; explicit --mtp-window 4/8 always stays fixed): short
-        // requests stay at kBlockWindow, long requests may use the wide window and fall back when acceptance drops.
-        mtp_window_dynamic = req_mtp_window <= 0 && is_qwen4 && engine.is_pre_sm80() &&
-                             most > kBlockWindow && mtp_window == kBlockWindow;
+        mtp_window_dynamic = req_mtp_window <= 0 && is_qwen4 && engine.is_pre_sm80() && most > kBlockWindow &&
+                             mtp_window == kBlockWindow;   // adaptive auto gate; see mtp_window.hpp
         leviathan = lev;
         stochastic_mtp = stoch_mtp;
         draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
@@ -1643,17 +1640,8 @@ struct Session {
             strata::poly::PolyTreeSpec pruned_tree{};
             strata::poly::PolyTreeSpec omni_tree{};
             int block_window = engine.guesses_at_once() ? most : mtp_window;
-            constexpr int64_t kDynMtpLongTokens = 256;
-            const bool mtp_dynamic_can_wide = mtp_window_dynamic && !engine.guesses_at_once() &&
-                                              block_window < most && max_new >= kDynMtpLongTokens;
-            if (mtp_dynamic_can_wide) {
-                block_window = most;
-                std::fprintf(stderr, "strata-poly: dynamic MTP window 4->%d (request max_new=%lld, pre-SM80 auto gate)\n",
-                             block_window, (long long) max_new);
-                std::fflush(stderr);
-            }
-            int dyn_mtp_offered = 0;
-            int dyn_mtp_accepted = 0;
+            strata::poly::DynMtpWindow dyn_mtp(block_window, most, mtp_window_dynamic, engine.guesses_at_once(), max_new);
+            block_window = dyn_mtp.window();
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
                                   Guesses::dcut_enabled();
@@ -1693,8 +1681,7 @@ struct Session {
 #endif
             float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
             const int mtp_cum_env = Guesses::mtp_cum_env();
-            bool use_mtp_cum =
-                !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+            bool use_mtp_cum = dyn_mtp.use_cum(engine.guesses_at_once(), mtp_cum_env);
             const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
             struct DrawCtxGuard {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
@@ -2578,24 +2565,9 @@ struct Session {
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
-                if (mtp_dynamic_can_wide && block_window > kBlockWindow && use.t > 1 && !use.lookup && ask) {
-                    // Count acceptance independently of the mtp_cum policy switch so a forced CUM=0
-                    // still falls back from the wide dynamic window when acceptance is low.
-                    dyn_mtp_offered += use.t - 1;
-                    dyn_mtp_accepted += right;
-                    // Low accept rate on a wide window makes verify cost dominate; drop to the stable
-                    // window 4 for the rest of this request (hysteresis: 16 drafts before deciding).
-                    if (dyn_mtp_offered >= 16 && dyn_mtp_accepted * 4 < dyn_mtp_offered * 3) {
-                        const int from_window = block_window;
-                        block_window = kBlockWindow;
-                        use_mtp_cum = !engine.guesses_at_once() &&
-                                      (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
-                        std::fprintf(stderr,
-                                     "strata-poly: dynamic MTP window %d->%d (acceptance %.2f over %d drafts)\n",
-                                     from_window, block_window,
-                                     (double) dyn_mtp_accepted / dyn_mtp_offered, dyn_mtp_offered);
-                        std::fflush(stderr);
-                    }
+                if (dyn_mtp.wide() && use.t > 1 && !use.lookup && ask && dyn_mtp.observe(use.t - 1, right)) {
+                    block_window = dyn_mtp.window();
+                    use_mtp_cum = dyn_mtp.use_cum(engine.guesses_at_once(), mtp_cum_env);
                 }
                 const double win_round_ms = ms_since(round);
                 const bool win_recorded = engine.took_record();
@@ -9798,12 +9770,6 @@ int main(int argc, char** argv) {
     }
 #endif
     Options o;
-    if (const char* v = std::getenv("STRATA_POLY_Q4_ONLY_KV"); v && *v) {   // V33 grayscale: off|auto|on (0/1 kept)
-        if (strata::core::parse_q4_only_kv_mode(v, o.q4_only_kv))
-            ;
-        else
-            std::fprintf(stderr, "strata-poly: STRATA_POLY_Q4_ONLY_KV=%s: expected off, auto, or on\n", v);
-    }
     CacheFlags cache;
     bool prompt_cache_every_explicit = false;
 #if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
@@ -9833,7 +9799,7 @@ int main(int argc, char** argv) {
                               std::strcmp(v, "off") != 0;
         if (want_stochastic_mtp) want_leviathan = true;
     }
-    int req_mtp_window = -1;   // -1 = auto (Qwen4: pre-SM80 dynamic 4/8 by output budget & accept rate, other arch 8 when --window>=8, else 4)
+    int req_mtp_window = -1;   // -1 = auto (8 for Qwen4 when --window>=8, else 4)
     if (const char* v = std::getenv("STRATA_POLY_MTP_WINDOW"); v && *v) req_mtp_window = std::atoi(v);
     float draw_temp_scale = 0.4f;
     if (const char* v = std::getenv("STRATA_POLY_DRAW_TEMP"); v && *v) {

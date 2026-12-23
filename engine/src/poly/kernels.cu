@@ -4868,6 +4868,7 @@ void store_q4_at(const float* x, block_q4_0* out, int n, const long long* at, in
 
 void dequant_q4_to_q8(const block_q4_0* in, int8_t* codes, uint16_t* scales, int n, int rows, void* stream,
                       const long long* at) {
+    if (!in || !codes || !scales) return;   // q4-only KV lane: no Q8_0 shadow rows to fill
     if ((n & 31) != 0) throw std::invalid_argument("dequant_q4_to_q8: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
