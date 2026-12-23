@@ -930,7 +930,8 @@ ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
 # conversation disk tier, and only then exits (Conversations::shutdown_disk_tier -> disk flush).  So past
 # ENGINE_QUIT_WAIT_S close() keeps waiting only while a spill is visibly underway and draining (*.tmp spill files in
 # the disk directory appeared during the window and keep changing), at most (conv-cache-mib + disk-queue-mib) /
-# ENGINE_SPILL_MIN_MIB_S seconds in all, and gives up after ENGINE_SPILL_STALL_S without a change.  That total is the
+# ENGINE_SPILL_MIN_MIB_S seconds in all (capped at ENGINE_SPILL_BUDGET_MAX_S, default 300 s; the env var
+# ENGINE_SPILL_BUDGET_MAX_S overrides the cap, 0 = no cap), and gives up after ENGINE_SPILL_STALL_S without a change.  That total is the
 # configured amount, an estimate and not a strict byte count of what the engine serializes: shared pinned / auto
 # prefix blobs a parked slot references are not in the parked MiB but may still be written out.  A slow disk used to
 # run past the flat 20 s and the engine was killed mid-spill: one *.tmp stayed behind (the engine ignores *.tmp for an
@@ -938,8 +939,21 @@ ENGINE_QUIT_WAIT_S, ENGINE_TERM_WAIT_S, ENGINE_KILL_WAIT_S = 20, 5, 20
 # host's live engine cannot be told apart by pid): the engine's own stale-temp rule applies there.  Local spill temps
 # are only removed under the directory's exclusive advisory lock and ownership claim (see _acquire_dir_lock).
 ENGINE_SPILL_MIN_MIB_S = 16
+ENGINE_SPILL_BUDGET_MAX_S = 300.0  # close() drain cap: a 32 GiB auto parked layer would otherwise wait ~38 min
 ENGINE_SPILL_STALL_S = 45          # whole-file flush can pause writes for a while on a slow or busy disk: do not cut that short
 ENGINE_QUIT_POLL_S = 0.5
+
+
+def spill_budget_cap() -> float:
+    raw = os.environ.get("ENGINE_SPILL_BUDGET_MAX_S") or os.environ.get("STRATA_ENGINE_SPILL_BUDGET_MAX_S")
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0:
+                return val
+        except ValueError:
+            pass
+    return ENGINE_SPILL_BUDGET_MAX_S
 
 
 def _host_avail_mib() -> int:
@@ -976,10 +990,12 @@ def engine_spill_budget(args: list[str], env: dict | None = None, cwd: str | Non
     parked layer only the queue bound remains.  (0, None) when there is no disk directory.  A relative directory is
     resolved against the engine's cwd, which is where the engine resolves it."""
     def opt(flag: str, env_name: str) -> str | None:
-        # Match engine CLI override semantics: the last occurrence of `flag` with a value wins.
-        for i in range(len(args) - 2, -1, -1):
-            if args[i] == flag:
+        # Match engine CLI override semantics: the last occurrence of `flag` (with or without `=`) wins.
+        for i in range(len(args) - 1, -1, -1):
+            if args[i] == flag and i + 1 < len(args):
                 return args[i + 1]
+            if args[i].startswith(flag + "="):
+                return args[i][len(flag) + 1:]
         e = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
         v = e.get(env_name)
         return str(v) if v not in (None, "") else None
@@ -7905,7 +7921,7 @@ class StrataEngine:
         """Wait for the engine to exit after STOP + QUIT: ENGINE_QUIT_WAIT_S as before.  If by the end of that
         window a shutdown conversation spill is underway (a *.tmp spill file appeared in the conversation disk
         directory during it), keep waiting while those files keep changing, up to conv-cache-mib /
-        ENGINE_SPILL_MIN_MIB_S in all, and give up after ENGINE_SPILL_STALL_S without a change.  Raises
+        ENGINE_SPILL_MIN_MIB_S in all (capped at ENGINE_SPILL_BUDGET_MAX_S, default 300 s), and give up after ENGINE_SPILL_STALL_S without a change.  Raises
         subprocess.TimeoutExpired when the wait is over."""
         proc = self.proc                              # bound once: a concurrent close() in another thread may null self.proc (#4792)
         if proc is None:
@@ -7937,7 +7953,9 @@ class StrataEngine:
             print(f"[strata] WARNING: the engine did not exit within {ENGINE_QUIT_WAIT_S:g} s of QUIT and no "
                   f"conversation-cache spill file was seen in {disk_dir} during that time; terminating it.", flush=True)
             raise subprocess.TimeoutExpired(getattr(proc, "args", ""), ENGINE_QUIT_WAIT_S)
-        budget = mib / ENGINE_SPILL_MIN_MIB_S
+        linear = mib / ENGINE_SPILL_MIN_MIB_S
+        cap = spill_budget_cap()
+        budget = min(linear, cap)
         hard = t0 + budget
         state, moved = spill_files(disk_dir, eng_pid), time.monotonic()
         while True:
@@ -7948,6 +7966,8 @@ class StrataEngine:
             reason = None
             if now >= hard:
                 reason = f"spill budget {budget:g} s for the {mib} MiB parked + in-flight disk-cache bound is used up"
+                if budget < linear:
+                    reason += f" (capped at {cap:g} s)"
             elif now - moved >= ENGINE_SPILL_STALL_S:
                 reason = f"no *.tmp spill file in {disk_dir} changed for {now - moved:.0f} s"
             if reason:
