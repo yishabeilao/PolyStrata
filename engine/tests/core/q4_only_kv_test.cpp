@@ -5,6 +5,7 @@
 #include "strata/core/q4_only_kv.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 
 using namespace strata::core;
 
@@ -62,6 +63,35 @@ int main() {
     CHECK(!parse_q4_only_kv_max_context("99999999999999999999999999", cap));
     CHECK(parse_q4_only_kv_max_context("9223372036854775807", cap) && cap == INT64_MAX);
     CHECK(!parse_q4_only_kv_max_context("9223372036854775808", cap));
+
+    // Item 203: ring-layout run tiling (half-full ring behaviour pinned by test).
+    CHECK(q4_only_ring_run(0, 20, 8) == 8);                              // ring run stops at the wrap
+    CHECK(q4_only_ring_run(8, 20, 8) == 8);
+    CHECK(q4_only_ring_run(13, 17, 8) == 3);                             // half-full ring tail
+    CHECK(q4_only_ring_run(16, 17, 8) == 1);
+    CHECK(q4_only_ring_run(3, 17, 0) == 14);                             // linear cache: one contiguous run
+    int64_t covered = 0;                                                 // ring layout: runs tile [lo, hi) exactly
+    for (int64_t p = 9; p < 31; ) {
+        const int64_t run = q4_only_ring_run(p, 31, 8);
+        CHECK(run > 0);
+        covered += run;
+        p += run;
+    }
+    CHECK(covered == 22);
+
+    // Env default switch (Options::q4_only_kv default): off / auto / on, invalid warns and stays off.
+#ifdef _WIN32
+    _putenv_s("STRATA_POLY_Q4_ONLY_KV", "auto");
+#else
+    setenv("STRATA_POLY_Q4_ONLY_KV", "auto", 1);
+#endif
+    CHECK(q4_only_kv_mode_from_env() == Q4OnlyKvMode::Auto);
+#ifdef _WIN32
+    _putenv_s("STRATA_POLY_Q4_ONLY_KV", "off");
+#else
+    setenv("STRATA_POLY_Q4_ONLY_KV", "off", 1);
+#endif
+    CHECK(q4_only_kv_mode_from_env() == Q4OnlyKvMode::Off);
 
     if (failed == 0) std::printf("q4_only_kv_test: ALL PASSED (512K q8 shadow = %llu B = %.4f GiB)\n",
                                  (unsigned long long) shadow_512k,

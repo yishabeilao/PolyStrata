@@ -132,6 +132,9 @@ class EngineSpillBudget(unittest.TestCase):
         self.assertEqual(S.engine_spill_budget(args, {}), (12288 + 2048, r"E:\x\conv-disk-v2"))
         args[-1] = "0"
         self.assertEqual(S.engine_spill_budget(args, {}), (12288, r"E:\x\conv-disk-v2"))
+        eq = ["--model=m", "--conversation-cache-mib=12288", "--conversation-cache-disk-dir=E:\\eq\\conv",
+              "--conversation-cache-disk-queue-mib=2048"]
+        self.assertEqual(S.engine_spill_budget(eq, {}), (12288 + 2048, r"E:\eq\conv"))   # --flag=value form
 
     def test_auto_uses_available_host_ram(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(S, "_host_avail_mib", lambda: 16384):
@@ -582,16 +585,27 @@ class WaitQuitSim(unittest.TestCase):
         self.assertEqual(self.clock.t, t0 + 30 + 45)
         self.assertIn("no *.tmp spill file", out.getvalue())
 
-    def test_production_budget_is_hard_capped_at_cache_mib_over_16_mib_s(self):
+    def test_production_budget_is_capped_at_300s_even_for_32g_auto(self):
         t0 = self.clock.t
         proc = ClockProc(self.clock)                                 # never exits
-        self.script([(t0, ())] + growing(t0 + 1, t0 + 2000))         # keeps growing every 0.5 s
+        self.script([(t0, ())] + growing(t0 + 1, t0 + 2500, every=0.5))   # keeps growing every 0.5 s
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(subprocess.TimeoutExpired):
-                S.StrataEngine._wait_quit(self.engine(proc))         # 12288 MiB / 16 MiB/s = 768 s
-        self.assertEqual(self.clock.t, t0 + 768)
-        self.assertIn("spill budget 768 s for the 12288 MiB parked + in-flight disk-cache bound is used up", out.getvalue())
+                S.StrataEngine._wait_quit(self.engine(proc, mib=32768 + 4096))   # linear 2304 s, capped to 300 s
+        self.assertEqual(self.clock.t, t0 + 300)
+        self.assertIn("spill budget 300 s for the 36864 MiB parked + in-flight disk-cache bound is used up (capped at 300 s)",
+                      out.getvalue())
+
+    def test_budget_cap_is_env_overridable(self):
+        t0 = self.clock.t
+        proc = ClockProc(self.clock)
+        self.script([(t0, ())] + growing(t0 + 1, t0 + 2500, every=0.5))
+        with mock.patch.dict(os.environ, {"ENGINE_SPILL_BUDGET_MAX_S": "120"}, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    S.StrataEngine._wait_quit(self.engine(proc, mib=32768 + 4096))
+        self.assertEqual(self.clock.t, t0 + 120)
 
     def test_small_budget_uses_the_same_formula(self):
         t0 = self.clock.t
