@@ -2241,16 +2241,26 @@ void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
     // conversation host caches once through the existing reclaim hook, and retry again
     // before paying the ~35% slower pageable fallback (which can also fail outright when
     // commit is exhausted).
+    // Reclaim parked conversation host caches for a failed residual allocation.  The hook takes
+    // Conversations locks and may allocate; never let an exception escape Engine::read().
+    const auto reclaim_host = [this](size_t bytes) noexcept -> size_t {
+        if (!host_reclaim_hook_) return 0;
+        try {
+            return host_reclaim_hook_(bytes);
+        } catch (...) {
+            return 0;
+        }
+    };
     h_res_buf_.ensure(
         need_rows, read_rows_, r_bytes,
-        [this](void** p, size_t bytes) -> int {
+        [this, &reclaim_host](void** p, size_t bytes) -> int {
             cudaError_t e = cudaMallocHost(p, bytes);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 *p = nullptr;
                 size_t reclaimed = 0;
                 for (int tries = 0; tries < 4 && e != cudaSuccess; ++tries) {
-                    if (tries == 1 && host_reclaim_hook_) reclaimed = host_reclaim_hook_(bytes);
+                    if (tries == 1) reclaimed = reclaim_host(bytes);
                     std::this_thread::sleep_for(std::chrono::milliseconds(tries == 0 ? 50 : 250));
                     e = cudaMallocHost(p, bytes);
                     if (e != cudaSuccess) {
@@ -2270,16 +2280,16 @@ void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
         [](void* p) {
             if (cudaFreeHost(p) != cudaSuccess) cudaGetLastError();
         },
-        [this](size_t bytes) -> void* {
+        [&reclaim_host](size_t bytes) -> void* {
             void* p = std::malloc(bytes);
-            if (!p && host_reclaim_hook_) {
-                const size_t freed = host_reclaim_hook_(bytes);
+            if (!p) {
+                const size_t freed = reclaim_host(bytes);
                 if (freed > 0) p = std::malloc(bytes);
             }
             return p;
         },
         [](void* p) { std::free(p); },
-        [this](size_t bytes, int err) {
+        [](size_t bytes, int err) {
             std::fprintf(stderr,
                          "strata-poly: prompt residual buffer (%.1f MiB): pinned memory unavailable (%s), "
                          "using pageable host memory\n",
