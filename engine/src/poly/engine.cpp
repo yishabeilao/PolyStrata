@@ -2235,22 +2235,51 @@ void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
 #if defined(STRATA_GPU_METAL)
     metal_prompt_active_ = true;
 #endif
+    // P1 (poly18fix): under tight Windows host-commit headroom WDDM can refuse a pinned
+    // allocation with cudaErrorAlreadyMapped ("resource already mapped") — typically right
+    // after end_read released the previous residual buffer.  Retry briefly, reclaim parked
+    // conversation host caches once through the existing reclaim hook, and retry again
+    // before paying the ~35% slower pageable fallback (which can also fail outright when
+    // commit is exhausted).
     h_res_buf_.ensure(
         need_rows, read_rows_, r_bytes,
-        [](void** p, size_t bytes) -> int {
-            const cudaError_t e = cudaMallocHost(p, bytes);
+        [this](void** p, size_t bytes) -> int {
+            cudaError_t e = cudaMallocHost(p, bytes);
             if (e != cudaSuccess) {
                 cudaGetLastError();
                 *p = nullptr;
+                size_t reclaimed = 0;
+                for (int tries = 0; tries < 4 && e != cudaSuccess; ++tries) {
+                    if (tries == 1 && host_reclaim_hook_) reclaimed = host_reclaim_hook_(bytes);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(tries == 0 ? 50 : 250));
+                    e = cudaMallocHost(p, bytes);
+                    if (e != cudaSuccess) {
+                        cudaGetLastError();
+                        *p = nullptr;
+                    }
+                }
+                if (e == cudaSuccess && reclaimed > 0) {
+                    std::fprintf(stderr,
+                                 "strata-poly: prompt residual buffer (%.1f MiB): pinned memory reclaimed by evicting "
+                                 "%.1f MiB of parked host cache\n",
+                                 (double) bytes / (1 << 20), (double) reclaimed / (1 << 20));
+                }
             }
             return (int) e;
         },
         [](void* p) {
             if (cudaFreeHost(p) != cudaSuccess) cudaGetLastError();
         },
-        [](size_t bytes) -> void* { return std::malloc(bytes); },
+        [this](size_t bytes) -> void* {
+            void* p = std::malloc(bytes);
+            if (!p && host_reclaim_hook_) {
+                const size_t freed = host_reclaim_hook_(bytes);
+                if (freed > 0) p = std::malloc(bytes);
+            }
+            return p;
+        },
         [](void* p) { std::free(p); },
-        [](size_t bytes, int err) {
+        [this](size_t bytes, int err) {
             std::fprintf(stderr,
                          "strata-poly: prompt residual buffer (%.1f MiB): pinned memory unavailable (%s), "
                          "using pageable host memory\n",
