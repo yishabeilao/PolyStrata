@@ -366,7 +366,33 @@ void test_pinned_alloc_retry_policy() {
         CHECK(p == &dummy);
         CHECK(calls == 1 && sleeps == 0 && reclaims == 0 && logs == 0);
     }
-    // AlreadyMapped (208): skip the retry loop entirely -- no sleep, no reclaim, straight to pageable.
+    // AlreadyMapped (208): evict parked host cache once and retry pinned immediately (no sleeps);
+    // success avoids the ~35% slower pageable path.
+    {
+        int calls = 0, sleeps = 0, reclaims = 0, logs = 0;
+        size_t log_bytes = 0, log_reclaimed = 0;
+        void* p = nullptr;
+        char dummy = 0;
+        const int e = strata::poly::pinned_alloc_with_retry(
+            &p, 2u << 30,
+            [&](void** out, size_t) {
+                ++calls;
+                if (calls == 1) {
+                    *out = nullptr;
+                    return strata::poly::kPinnedErrAlreadyMapped;
+                }
+                *out = &dummy;
+                return 0;
+            },
+            [&](size_t) { ++reclaims; return (size_t) 4096; },
+            [&](int) { ++sleeps; },
+            [&](size_t n, size_t r) { ++logs; log_bytes = n; log_reclaimed = r; });
+        CHECK(e == 0);
+        CHECK(p == &dummy);
+        CHECK(calls == 2 && sleeps == 0 && reclaims == 1 && logs == 1);
+        CHECK(log_bytes == (2u << 30) && log_reclaimed == 4096);
+    }
+    // Persistent AlreadyMapped (208): exactly one reclaim + one retry, no sleeps, then give up.
     {
         int calls = 0, sleeps = 0, reclaims = 0, logs = 0;
         void* p = (void*) &sleeps;  // must be cleared on failure
@@ -382,7 +408,7 @@ void test_pinned_alloc_retry_policy() {
             [&](size_t, size_t) { ++logs; });
         CHECK(e == strata::poly::kPinnedErrAlreadyMapped);
         CHECK(p == nullptr);
-        CHECK(calls == 1 && sleeps == 0 && reclaims == 0 && logs == 0);
+        CHECK(calls == 2 && sleeps == 0 && reclaims == 1 && logs == 0);
     }
     // Transient failure: sleep 50 ms, reclaim once, sleep 250 ms, succeed on the 4th attempt.
     {

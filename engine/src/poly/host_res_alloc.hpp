@@ -104,22 +104,32 @@ struct HostResBuffer {
 };
 
 // cudaErrorAlreadyMapped ("resource already mapped", 208): under WDDM this means the driver cannot
-// create a new pinned mapping right now; retrying with sleeps and evicting parked host cache does
-// not make the mapping appear, so callers should skip the retry loop and go straight to pageable.
+// create a new pinned mapping right now, typically because parked host caches still pin memory.
+// Evicting that cache once (no backoff sleeps) usually lets the pinned allocation succeed; only if
+// it still fails do we go straight to pageable (see p1fix-test: 1714-1845 tok/s pinned vs ~991 tok/s
+// pageable at 64K).  Other error codes use a bounded sleep+reclaim retry loop.
 inline constexpr int kPinnedErrAlreadyMapped = 208;
 
 // Runs the pinned-allocation retry policy for a failed HostResBuffer pinned request:
-//   - first attempt fails with `skip_retry_err` (AlreadyMapped): return immediately, no sleep/reclaim;
-//   - otherwise call `reclaim(bytes)` once before retry #2, sleep 50 ms before retry #1 and 250 ms
-//     before retries #2..4, and report reclaimed bytes through `log` when a retry succeeds.
+//   - `already_mapped_err` (208): call `reclaim(bytes)` once, retry immediately (no sleeps); if the
+//     retry still fails, return that error so the caller falls back to pageable;
+//   - otherwise sleep 50 ms before retry #1 and 250 ms before retries #2..4, call `reclaim(bytes)`
+//     once before retry #2, and report reclaimed bytes through `log` when a retry succeeds.
 // Never throws; `sleep`, `reclaim` and `log` are supplied by the caller (testable, CUDA-free).
 template <class AllocPinned, class Reclaim, class Sleep, class Log>
 inline int pinned_alloc_with_retry(void** p, size_t bytes, AllocPinned&& alloc_pinned, Reclaim&& reclaim,
-                                   Sleep&& sleep, Log&& log, int skip_retry_err = kPinnedErrAlreadyMapped) {
+                                   Sleep&& sleep, Log&& log, int already_mapped_err = kPinnedErrAlreadyMapped) {
     if (p) *p = nullptr;
     int e = alloc_pinned(p, bytes);
     if (e == 0 && p && *p) return 0;
-    if (e != 0 && e == skip_retry_err) {
+    if (e != 0 && e == already_mapped_err) {
+        const size_t reclaimed = reclaim(bytes);
+        if (p) *p = nullptr;
+        e = alloc_pinned(p, bytes);
+        if (e == 0 && p && *p) {
+            if (reclaimed > 0) log(bytes, reclaimed);
+            return 0;
+        }
         if (p) *p = nullptr;
         return e;
     }
