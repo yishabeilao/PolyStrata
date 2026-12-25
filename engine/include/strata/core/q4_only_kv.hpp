@@ -32,7 +32,9 @@ enum class Q4OnlyKvMode : uint8_t { Off = 0, Auto = 1, On = 2 };
 
 constexpr bool q4_only_auto_eligible(int64_t max_context, int64_t cap = 0) {
     if (cap <= 0) return true;
-    return max_context > 0 && max_context <= cap;
+    // max_context <= 0 means --max-context was not given (or unbounded); do not silently
+    // degrade auto to q4+q8 on an unset context.
+    return max_context <= 0 || max_context <= cap;
 }
 
 inline bool parse_q4_only_kv_mode(const char* text, Q4OnlyKvMode& out) {

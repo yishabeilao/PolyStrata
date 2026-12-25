@@ -2254,28 +2254,25 @@ void Engine::alloc_h_res(int need_rows, size_t r_bytes) {
     h_res_buf_.ensure(
         need_rows, read_rows_, r_bytes,
         [this, &reclaim_host](void** p, size_t bytes) -> int {
-            cudaError_t e = cudaMallocHost(p, bytes);
-            if (e != cudaSuccess) {
-                cudaGetLastError();
-                *p = nullptr;
-                size_t reclaimed = 0;
-                for (int tries = 0; tries < 4 && e != cudaSuccess; ++tries) {
-                    if (tries == 1) reclaimed = reclaim_host(bytes);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(tries == 0 ? 50 : 250));
-                    e = cudaMallocHost(p, bytes);
-                    if (e != cudaSuccess) {
-                        cudaGetLastError();
-                        *p = nullptr;
-                    }
+            const auto alloc_pinned = [](void** out, size_t n) -> int {
+                cudaError_t e = cudaMallocHost(out, n);
+                if (e != cudaSuccess) {
+                    cudaGetLastError();
+                    *out = nullptr;
                 }
-                if (e == cudaSuccess && reclaimed > 0) {
+                return (int) e;
+            };
+            return pinned_alloc_with_retry(
+                p, bytes, alloc_pinned,
+                [&reclaim_host](size_t n) -> size_t { return reclaim_host(n); },
+                [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); },
+                [](size_t n, size_t reclaimed) {
                     std::fprintf(stderr,
                                  "strata-poly: prompt residual buffer (%.1f MiB): pinned memory reclaimed by evicting "
                                  "%.1f MiB of parked host cache\n",
-                                 (double) bytes / (1 << 20), (double) reclaimed / (1 << 20));
-                }
-            }
-            return (int) e;
+                                 (double) n / (1 << 20), (double) reclaimed / (1 << 20));
+                },
+                (int) cudaErrorAlreadyMapped);
         },
         [](void* p) {
             if (cudaFreeHost(p) != cudaSuccess) cudaGetLastError();

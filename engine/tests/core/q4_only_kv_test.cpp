@@ -48,6 +48,8 @@ int main() {
     CHECK(!q4_only_auto_eligible(262145, 262144));
     CHECK(!q4_only_auto_eligible(524288, 262144));
     CHECK(!q4_only_auto_eligible(524288, 524288 - 1));
+    CHECK(q4_only_auto_eligible(0, 262144));      // --max-context unset must not degrade auto
+    CHECK(q4_only_auto_eligible(0));
 
     // Strict --q4-only-kv-max-context parser: valid decimal only; reject sign/space/junk/overflow.
     int64_t cap = -1;

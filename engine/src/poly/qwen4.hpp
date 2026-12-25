@@ -33,6 +33,7 @@
 #include <memory>
 #include <thread>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -872,17 +873,17 @@ private:
     bool has_ple_ = false;
     // V33 prototype: q4-only KV lane (--q4-only-kv / STRATA_POLY_Q4_ONLY_KV), resolved lazily on first use.
     q4_only_ops::Q4OnlyLaneState q4_only_resolve() const {
-        if (!q4_only_resolved_) {
-            q4_only_resolved_ = true;
-            const auto st = q4_only_ops::resolve_q4_only_lane(
+        // Resolve once, race-free: concurrent readers (restore/warm paths) must not observe a
+        // half-written lane state.
+        std::call_once(q4_only_once_, [this]() {
+            q4_only_state_ = q4_only_ops::resolve_q4_only_lane(
                 {opt_.q4_only_kv, opt_.max_context, opt_.q4_only_kv_max_context, opt_.kv_format == KvFmt::kQ4_0,
                  hostkv_planned(), basinkv_on(), hk_rows_ok(), axes_ != nullptr, kv_ring_alloc(), n_kv_, head_dim_});
-            q4_only_state_ = st;
-        }
+        });
         return q4_only_state_;
     }
-    mutable bool q4_only_resolved_ = false;
-    mutable q4_only_ops::Q4OnlyLaneState q4_only_state_;
+    mutable std::once_flag q4_only_once_;
+    mutable q4_only_ops::Q4OnlyLaneState q4_only_state_{};
     int ple_layer_ = -1;
     int ple_ngram_ = 3, ple_per_gram_ = 8, ple_n_heads_ = 0, ple_head_dim_ = 0, ple_dim_ = 0;
     int ple_conv_k_ = 4, ple_dil_ = 3, ple_hist_len_ = 9;

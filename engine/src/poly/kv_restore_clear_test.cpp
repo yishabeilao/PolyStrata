@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strata::core;
@@ -145,6 +146,50 @@ int main() {
         kv_restore_zero_host_rows(host.data(), 16, 8, 8);
         kv_restore_zero_host_rows(nullptr, 16, 0, 8);
         kv_restore_zero_host_rows(host.data(), 0, 0, 8);
+    }
+
+    // Host mirror slot slices (batch_hostkv_on()): slot k owns rows [k*ring, (k+1)*ring). Restoring slot 1
+    // at pos 1 must zero only rows [ring+1, 2*ring) and keep slot 0's live rows and slot 1's row 0.
+    {
+        const size_t row_bytes = 16;
+        const int64_t slot_rows = 4;
+        std::vector<uint8_t> host(2 * slot_rows * row_bytes, 0xA5);
+        kv_restore_zero_host_rows_slot(host.data(), row_bytes, slot_rows, 1, slot_rows);
+        for (int64_t r = 0; r < 2 * slot_rows; ++r) {
+            const bool cleared = r >= slot_rows + 1 && r < 2 * slot_rows;
+            for (size_t b = 0; b < row_bytes; ++b)
+                expect(host[(size_t) r * row_bytes + b] == (cleared ? 0 : 0xA5), "host slot slice [base+pos, base+rows)");
+        }
+        std::fill(host.begin(), host.end(), 0xA5);
+        kv_restore_zero_host_rows_slot(host.data(), row_bytes, 0, 2, slot_rows);
+        for (int64_t r = 0; r < 2 * slot_rows; ++r) {
+            const bool cleared = r >= 2 && r < slot_rows;
+            for (size_t b = 0; b < row_bytes; ++b)
+                expect(host[(size_t) r * row_bytes + b] == (cleared ? 0 : 0xA5), "slot 0 slice clear keeps slot 1");
+        }
+        // Two concurrent session restores on distinct slots of one shared host mirror never cross slots.
+        std::vector<uint8_t> shared(2 * slot_rows * row_bytes, 0xA5);
+        auto restore_slot = [&](int64_t slot, int64_t pos) {
+            for (int iter = 0; iter < 200; ++iter) {
+                std::memset(shared.data() + (size_t) (slot * slot_rows) * row_bytes, 0xA5,
+                            (size_t) slot_rows * row_bytes);
+                kv_restore_zero_host_rows_slot(shared.data(), row_bytes, slot * slot_rows, pos, slot_rows);
+            }
+        };
+        std::thread t0(restore_slot, 0, 1);
+        std::thread t1(restore_slot, 1, 2);
+        t0.join();
+        t1.join();
+        for (int64_t slot = 0; slot < 2; ++slot) {
+            const int64_t pos = slot == 0 ? 1 : 2;
+            for (int64_t r = 0; r < slot_rows; ++r) {
+                const bool cleared = r >= pos;
+                for (size_t b = 0; b < row_bytes; ++b) {
+                    expect(shared[(size_t) (slot * slot_rows + r) * row_bytes + b] == (cleared ? 0 : 0xA5),
+                           "concurrent slot restore isolates slots");
+                }
+            }
+        }
     }
 
     // Chunking splits only very large spans, at whole rows, and never loses or repeats a row.

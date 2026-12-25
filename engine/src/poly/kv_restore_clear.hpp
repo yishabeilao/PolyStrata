@@ -127,6 +127,13 @@ inline void kv_restore_zero_host_rows(void* p, size_t row_bytes, int64_t row0, i
     std::memset((uint8_t*) p + (size_t) row0 * row_bytes, 0, (size_t) (rows - row0) * row_bytes);
 }
 
+/// Zeroes slot-local rows [row0, rows) of a host mirror whose slot slice starts at `base_row`
+/// (bound_ * ring under batch_hostkv_on()); a restore of one slot never touches another slot's rows.
+inline void kv_restore_zero_host_rows_slot(void* p, size_t row_bytes, int64_t base_row, int64_t row0, int64_t rows) {
+    if (base_row < 0) base_row = 0;
+    kv_restore_zero_host_rows(p, row_bytes, base_row + row0, base_row + rows);
+}
+
 /// At most this many bytes go into one cudaMemsetAsync; a larger span is split at whole rows.
 inline constexpr size_t kKvRestoreMemsetBytes = (size_t) 1 << 30;
 inline int64_t kv_restore_chunk_rows(size_t stride, int64_t remaining) {

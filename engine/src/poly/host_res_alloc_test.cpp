@@ -346,9 +346,100 @@ void test_host_registration_overlap_detection() {
     CHECK(!strata::poly::host_range_overlaps_registered(pieces, buf_b + 2048, 2048));
 }
 
+void test_pinned_alloc_retry_policy() {
+    // First-attempt success: no sleep, no reclaim, no log.
+    {
+        int calls = 0, sleeps = 0, reclaims = 0, logs = 0;
+        void* p = nullptr;
+        char dummy = 0;
+        const int e = strata::poly::pinned_alloc_with_retry(
+            &p, 1024,
+            [&](void** out, size_t) {
+                ++calls;
+                *out = &dummy;
+                return 0;
+            },
+            [&](size_t) { ++reclaims; return (size_t) 0; },
+            [&](int) { ++sleeps; },
+            [&](size_t, size_t) { ++logs; });
+        CHECK(e == 0);
+        CHECK(p == &dummy);
+        CHECK(calls == 1 && sleeps == 0 && reclaims == 0 && logs == 0);
+    }
+    // AlreadyMapped (208): skip the retry loop entirely -- no sleep, no reclaim, straight to pageable.
+    {
+        int calls = 0, sleeps = 0, reclaims = 0, logs = 0;
+        void* p = (void*) &sleeps;  // must be cleared on failure
+        const int e = strata::poly::pinned_alloc_with_retry(
+            &p, 2u << 30,
+            [&](void** out, size_t) {
+                ++calls;
+                *out = nullptr;
+                return strata::poly::kPinnedErrAlreadyMapped;
+            },
+            [&](size_t) { ++reclaims; return (size_t) 4096; },
+            [&](int) { ++sleeps; },
+            [&](size_t, size_t) { ++logs; });
+        CHECK(e == strata::poly::kPinnedErrAlreadyMapped);
+        CHECK(p == nullptr);
+        CHECK(calls == 1 && sleeps == 0 && reclaims == 0 && logs == 0);
+    }
+    // Transient failure: sleep 50 ms, reclaim once, sleep 250 ms, succeed on the 4th attempt.
+    {
+        int calls = 0, reclaims = 0, logs = 0;
+        std::vector<int> slept;
+        size_t log_bytes = 0, log_reclaimed = 0;
+        void* p = nullptr;
+        char dummy = 0;
+        const int e = strata::poly::pinned_alloc_with_retry(
+            &p, 4096,
+            [&](void** out, size_t) {
+                ++calls;
+                if (calls < 4) {
+                    *out = nullptr;
+                    return 2;
+                }
+                *out = &dummy;
+                return 0;
+            },
+            [&](size_t) { ++reclaims; return (size_t) 8192; },
+            [&](int ms) { slept.push_back(ms); },
+            [&](size_t n, size_t r) { ++logs; log_bytes = n; log_reclaimed = r; });
+        CHECK(e == 0);
+        CHECK(p == &dummy);
+        CHECK(calls == 4);
+        CHECK(reclaims == 1);
+        CHECK(slept.size() == 3 && slept[0] == 50 && slept[1] == 250 && slept[2] == 250);
+        CHECK(logs == 1 && log_bytes == 4096 && log_reclaimed == 8192);
+    }
+    // Persistent non-AlreadyMapped failure: 1 initial + 4 retries, reclaim once before retry #2.
+    {
+        int calls = 0, reclaims = 0, logs = 0;
+        std::vector<int> slept;
+        void* p = (void*) &calls;
+        const int e = strata::poly::pinned_alloc_with_retry(
+            &p, 4096,
+            [&](void** out, size_t) {
+                ++calls;
+                *out = nullptr;
+                return 2;
+            },
+            [&](size_t) { ++reclaims; return (size_t) 0; },
+            [&](int ms) { slept.push_back(ms); },
+            [&](size_t, size_t) { ++logs; });
+        CHECK(e == 2);
+        CHECK(p == nullptr);
+        CHECK(calls == 5);
+        CHECK(reclaims == 1);
+        CHECK(slept.size() == 4 && slept[0] == 50 && slept[1] == 250 && slept[2] == 250 && slept[3] == 250);
+        CHECK(logs == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_pinned_alloc_retry_policy();
     test_pinned_happy_path_and_reuse();
     test_2gib_already_mapped_falls_back_to_pageable();
     test_rounded_2gib_retries_exact_pinned_before_pageable();

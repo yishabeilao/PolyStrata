@@ -10053,10 +10053,7 @@ int main(int argc, char** argv) {
         else if (a == "--q4-only-kv" || a.rfind("--q4-only-kv=", 0) == 0) {
             // V33 grayscale switch: off (default) | auto (q4-only for every context unless --q4-only-kv-max-context caps it) | on (force).
             const char* mv = a == "--q4-only-kv" ? nullptr : a.c_str() + strlen("--q4-only-kv=");
-            if (!mv && i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') {
-                strata::core::Q4OnlyKvMode probe;
-                if (strata::core::parse_q4_only_kv_mode(argv[i + 1], probe)) mv = argv[++i];
-            }
+            if (!mv && i + 1 < argc && argv[i + 1] && argv[i + 1][0] != '-') mv = argv[++i];
             strata::core::Q4OnlyKvMode mode = strata::core::Q4OnlyKvMode::On;   // bare --q4-only-kv keeps the old opt-in behavior
             if (mv && !strata::core::parse_q4_only_kv_mode(mv, mode)) {
                 std::fprintf(stderr, "strata-poly: --q4-only-kv expects off, auto, or on (got '%s')\n", mv);

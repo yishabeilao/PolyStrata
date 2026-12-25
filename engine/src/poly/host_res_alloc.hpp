@@ -103,6 +103,41 @@ struct HostResBuffer {
     }
 };
 
+// cudaErrorAlreadyMapped ("resource already mapped", 208): under WDDM this means the driver cannot
+// create a new pinned mapping right now; retrying with sleeps and evicting parked host cache does
+// not make the mapping appear, so callers should skip the retry loop and go straight to pageable.
+inline constexpr int kPinnedErrAlreadyMapped = 208;
+
+// Runs the pinned-allocation retry policy for a failed HostResBuffer pinned request:
+//   - first attempt fails with `skip_retry_err` (AlreadyMapped): return immediately, no sleep/reclaim;
+//   - otherwise call `reclaim(bytes)` once before retry #2, sleep 50 ms before retry #1 and 250 ms
+//     before retries #2..4, and report reclaimed bytes through `log` when a retry succeeds.
+// Never throws; `sleep`, `reclaim` and `log` are supplied by the caller (testable, CUDA-free).
+template <class AllocPinned, class Reclaim, class Sleep, class Log>
+inline int pinned_alloc_with_retry(void** p, size_t bytes, AllocPinned&& alloc_pinned, Reclaim&& reclaim,
+                                   Sleep&& sleep, Log&& log, int skip_retry_err = kPinnedErrAlreadyMapped) {
+    if (p) *p = nullptr;
+    int e = alloc_pinned(p, bytes);
+    if (e == 0 && p && *p) return 0;
+    if (e != 0 && e == skip_retry_err) {
+        if (p) *p = nullptr;
+        return e;
+    }
+    size_t reclaimed = 0;
+    for (int tries = 0; tries < 4; ++tries) {
+        if (tries == 1) reclaimed = reclaim(bytes);
+        sleep(tries == 0 ? 50 : 250);
+        if (p) *p = nullptr;
+        e = alloc_pinned(p, bytes);
+        if (e == 0 && p && *p) {
+            if (reclaimed > 0) log(bytes, reclaimed);
+            return 0;
+        }
+    }
+    if (p) *p = nullptr;
+    return e;
+}
+
 // Returns true iff allocating and pinning `piece_bytes` in the background --lock-experts loop leaves at
 // least `floor_bytes` of available RAM for subsequent requests (prompt staging, checkpoints, vision).
 inline bool lock_loop_has_headroom(size_t avail_bytes, size_t floor_bytes, size_t piece_bytes) noexcept {
