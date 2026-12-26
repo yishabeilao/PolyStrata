@@ -306,6 +306,22 @@ void test_should_warm_ple_table() {
     CHECK(!should_warm_ple_table(8200 * MiB, 10986 * MiB, 0, 0, win_headroom));
     CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), q4_ple, 0, 0,
                                  std::numeric_limits<size_t>::max() - 1024));
+
+    // STRATA_PLE_WARM_WAIT_MS parsing: unset/invalid/negative/zero/overflow fall back to default;
+    // positive values above 600000 ms clamp; valid 1..600000 passes through.
+    bool valid = false, clamped = false;
+    CHECK(parse_ple_warm_wait_ms(nullptr, &valid, &clamped) == kPleWarmWaitDefaultMs && valid && !clamped);
+    CHECK(parse_ple_warm_wait_ms("", &valid, &clamped) == kPleWarmWaitDefaultMs && !valid && !clamped);
+    CHECK(parse_ple_warm_wait_ms("abc", &valid, &clamped) == kPleWarmWaitDefaultMs && !valid && !clamped);
+    CHECK(parse_ple_warm_wait_ms("10ms", &valid, &clamped) == kPleWarmWaitDefaultMs && !valid);
+    CHECK(parse_ple_warm_wait_ms("0", &valid, &clamped) == kPleWarmWaitDefaultMs && !valid);
+    CHECK(parse_ple_warm_wait_ms("-1", &valid, &clamped) == kPleWarmWaitDefaultMs && !valid);
+    CHECK(parse_ple_warm_wait_ms("999999999999999999999999999", &valid, &clamped) == kPleWarmWaitDefaultMs &&
+          !valid);
+    CHECK(parse_ple_warm_wait_ms("1", &valid, &clamped) == 1 && valid && !clamped);
+    CHECK(parse_ple_warm_wait_ms("600000", &valid, &clamped) == 600000 && valid && !clamped);
+    CHECK(parse_ple_warm_wait_ms("600001", &valid, &clamped) == 600000 && valid && clamped);
+    CHECK(parse_ple_warm_wait_ms("9223372036854775807", &valid, &clamped) == 600000 && valid && clamped);
 }
 
 void test_pending_mapped_cold_lut_bytes() {

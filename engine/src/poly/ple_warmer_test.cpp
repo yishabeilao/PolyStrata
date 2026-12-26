@@ -369,6 +369,75 @@ void test_real_os_file_mmap_standby_release() {
     fs::remove(path, ec);
 }
 
+void test_wait_for_callback_and_warm_state() {
+    std::vector<uint8_t> buf(size_t(16) << 20, 1);
+    {
+        PleWarmer w;
+        std::atomic<int> cb_result{-1};
+        auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, nullptr, done));
+        CHECK(w.wait_for(5000));
+        CHECK(cb_result.load(std::memory_order_acquire) == (int) PleWarmer::WarmResult::kCompleted);
+        CHECK(w.result() == PleWarmer::WarmResult::kCompleted);
+        CHECK(!w.active());
+    }
+    {
+        // Timeout: a slow release keeps the pass active past wait_for's deadline; the callback later
+        // reports completion once the pass finishes.
+        PleWarmer w;
+        std::atomic<int> cb_result{-1};
+        std::atomic<bool> gate{false};
+        auto release_slow = [&](const uint8_t*, size_t) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            while (!gate.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        };
+        auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, release_slow, done));
+        CHECK(!w.wait_for(5));
+        CHECK(w.active());
+        CHECK(cb_result.load(std::memory_order_acquire) == -1);
+        gate.store(true, std::memory_order_release);
+        CHECK(w.wait_for(5000));
+        CHECK(cb_result.load(std::memory_order_acquire) == (int) PleWarmer::WarmResult::kCompleted);
+        CHECK(w.result() == PleWarmer::WarmResult::kCompleted);
+    }
+    {
+        // Cancellation: stop() during a slow pass reports cancelled through the callback/result.
+        PleWarmer w;
+        std::atomic<int> cb_result{-1};
+        auto release_slow = [](const uint8_t*, size_t) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        };
+        auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(4) << 20, nullptr, release_slow, done));
+        CHECK(!w.wait_for(1));
+        w.stop();
+        CHECK(cb_result.load(std::memory_order_acquire) == (int) PleWarmer::WarmResult::kCancelled);
+        CHECK(w.result() == PleWarmer::WarmResult::kCancelled);
+        CHECK(!w.active());
+    }
+    {
+        // Generation-based mapping invalidation and stale-callback rejection.
+        PleWarmer::PleWarmState st;
+        CHECK(st.same_generation() && !st.in_progress && !st.complete);
+        st.mark_started();
+        CHECK(st.same_generation() && st.in_progress && !st.complete);
+        st.mark_finished(PleWarmer::WarmResult::kCompleted);
+        CHECK(!st.in_progress && st.complete);
+        st.invalidate();
+        CHECK(!st.same_generation() && !st.in_progress && !st.complete);
+        st.mark_finished(PleWarmer::WarmResult::kCompleted);  // stale callback must be ignored
+        CHECK(!st.complete);
+        st.mark_started();
+        st.mark_finished(PleWarmer::WarmResult::kCancelled);
+        CHECK(!st.in_progress && !st.complete);
+        st.mark_started();
+        st.mark_finished(PleWarmer::WarmResult::kFailed);
+        CHECK(!st.in_progress && !st.complete);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -377,6 +446,7 @@ int main() {
     test_no_release_mode_touched_and_idempotency();
     test_mid_warm_stop_drop_race_and_restart();
     test_real_os_file_mmap_standby_release();
+    test_wait_for_callback_and_warm_state();
     if (g_failed) {
         std::fprintf(stderr, "poly_ple_warmer_test: %d failed\n", g_failed);
         return 1;

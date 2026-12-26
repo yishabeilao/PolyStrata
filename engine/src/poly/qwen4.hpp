@@ -963,10 +963,7 @@ private:
     bool ffn_xq_skipped_ = false;      // true when gr_read_after_write(hc_ffn) skipped Q8_1 quantization for moe_a10
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
-    const uint8_t* ple_warm_base_ = nullptr;   ///< mapping identity used for the current warm state
-    size_t ple_warm_total_ = 0;
-    bool ple_warm_in_progress_ = false;
-    bool ple_warm_complete_ = false;
+    PleWarmer::PleWarmState ple_warm_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -23,6 +25,30 @@ inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
 // Callers may pass a smaller explicit headroom for clean Standby-reclaimable pages (Qwen4 on Windows
 // passes a 2 GiB override; see start_ple_warmer).
 inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
+inline constexpr size_t kPleWarmWaitDefaultMs = 30000;
+inline constexpr size_t kPleWarmWaitMaxMs = 600000;
+
+// Parses STRATA_PLE_WARM_WAIT_MS. Unset/invalid/negative/zero/overflow values fall back to
+// default_ms (valid=false); positive values above max_ms are clamped (clamped=true). The caller
+// logs invalid/clamped values so bad environment input is visible without changing fail-safe timing.
+inline size_t parse_ple_warm_wait_ms(const char* raw, bool* valid = nullptr, bool* clamped = nullptr,
+                                     size_t default_ms = kPleWarmWaitDefaultMs,
+                                     size_t max_ms = kPleWarmWaitMaxMs) noexcept {
+    if (valid) *valid = true;
+    if (clamped) *clamped = false;
+    if (!raw) return default_ms;
+    if (valid) *valid = false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || v <= 0) return default_ms;
+    if (valid) *valid = true;
+    if (static_cast<unsigned long long>(v) > static_cast<unsigned long long>(max_ms)) {
+        if (clamped) *clamped = true;
+        return max_ms;
+    }
+    return static_cast<size_t>(v);
+}
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;

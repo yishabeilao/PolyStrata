@@ -68,13 +68,45 @@ public:
         }
     }
 
+    enum class WarmResult : uint8_t { kNone = 0, kCompleted, kCancelled, kFailed };
+
+    // Per-mapping warm lifecycle: generation bumps on explicit invalidation (load/drop/stop), so an
+    // old background pass can never be mistaken for the current mapping even if the same mmap address
+    // and size are reused.
+    struct PleWarmState {
+        uint64_t generation = 0;
+        std::atomic<uint64_t> pass_generation{0};
+        std::atomic<bool> in_progress{false};
+        std::atomic<bool> complete{false};
+
+        void invalidate() noexcept {
+            ++generation;
+            in_progress.store(false, std::memory_order_release);
+            complete.store(false, std::memory_order_release);
+        }
+        bool same_generation() const noexcept {
+            return pass_generation.load(std::memory_order_acquire) == generation;
+        }
+        void mark_started() noexcept {
+            pass_generation.store(generation, std::memory_order_release);
+            in_progress.store(true, std::memory_order_release);
+            complete.store(false, std::memory_order_release);
+        }
+        void mark_finished(WarmResult result) noexcept {
+            if (pass_generation.load(std::memory_order_acquire) != generation) return;
+            in_progress.store(false, std::memory_order_release);
+            complete.store(result == WarmResult::kCompleted, std::memory_order_release);
+        }
+    };
+
     // Starts background sequential warming over [base, base + total) in chunk_bytes increments.
     // When release_chunk_fn is provided (Windows), each warmed chunk's interior pages are released
     // immediately from the active Working Set to the Standby List so peak active WS stays bounded to
-    // one chunk while warmed pages remain hot in Standby RAM.
-    template <class WillNeedFn, class ReleaseChunkFn>
+    // one chunk while warmed pages remain hot in Standby RAM. done_fn(result) runs once on the warmer
+    // thread after running_ clears (success, cancellation, or failure).
+    template <class WillNeedFn, class ReleaseChunkFn, class DoneFn>
     bool start(const uint8_t* base, size_t total, size_t page_bytes, size_t chunk_bytes,
-               WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn) {
+               WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn, DoneFn done_fn) {
         if (!base || total == 0 || page_bytes == 0 || chunk_bytes == 0) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (thread_.joinable()) {
@@ -87,72 +119,106 @@ public:
         try {
             thread_ = std::thread([this, base, total, page_bytes, chunk_bytes, release_chunks,
                                    willneed = std::move(willneed_fn),
-                                   release = std::move(release_chunk_fn)]() mutable {
-                struct RunningGuard {
-                    std::atomic<bool>& flag;
-                    ~RunningGuard() { flag.store(false, std::memory_order_release); }
-                } guard{running_};
+                                   release = std::move(release_chunk_fn),
+                                   done = std::move(done_fn)]() mutable {
+                last_result_.store(static_cast<int>(WarmResult::kNone), std::memory_order_release);
+                WarmResult result = WarmResult::kCompleted;
+                {
+                    struct RunningGuard {
+                        std::atomic<bool>& flag;
+                        ~RunningGuard() { flag.store(false, std::memory_order_release); }
+                    } guard{running_};
 
-                const PlePageRange table_pages = ple_interior_pages(base, total, page_bytes);
-                uintptr_t released_end = table_pages.begin;
-                uintptr_t last_touched_hi = reinterpret_cast<uintptr_t>(base);
-                const volatile uint8_t* vbase = base;
-                uint8_t acc = 0;
+                    try {
+                        const PlePageRange table_pages = ple_interior_pages(base, total, page_bytes);
+                        uintptr_t released_end = table_pages.begin;
+                        uintptr_t last_touched_hi = reinterpret_cast<uintptr_t>(base);
+                        const volatile uint8_t* vbase = base;
+                        uint8_t acc = 0;
+                        bool cancelled = false;
 
-                constexpr size_t kStopCheckPages = 64;
-                for (size_t off = 0; off < total; off += chunk_bytes) {
-                    if (stop_.load(std::memory_order_acquire)) break;
-                    const size_t len = std::min(chunk_bytes, total - off);
-                    invoke_span_fn(willneed, base + off, len);
-
-                    size_t touched_in_chunk = 0;
-                    size_t page_idx = 0;
-                    bool stopped = false;
-                    for (size_t i = 0; i < len; i += page_bytes, ++page_idx) {
-                        if ((page_idx & (kStopCheckPages - 1)) == 0 && stop_.load(std::memory_order_acquire)) {
-                            stopped = true;
-                            break;
-                        }
-                        acc ^= vbase[off + i];
-                        touched_in_chunk = (len - i > page_bytes) ? (i + page_bytes) : len;
-                    }
-                    if (!stopped && len > 0) {
-                        acc ^= vbase[off + len - 1];
-                        touched_in_chunk = len;
-                    }
-                    if (touched_in_chunk > 0) {
-                        const uintptr_t touched_hi = reinterpret_cast<uintptr_t>(base + off) + touched_in_chunk;
-                        if (touched_hi > last_touched_hi) last_touched_hi = touched_hi;
-                        if (release_chunks && !table_pages.empty()) {
-                            const uintptr_t chunk_end =
-                                std::min(table_pages.end, touched_hi - (touched_hi % page_bytes));
-                            if (chunk_end > released_end) {
-                                invoke_span_fn(release, reinterpret_cast<const uint8_t*>(released_end),
-                                               static_cast<size_t>(chunk_end - released_end));
-                                released_end = chunk_end;
+                        constexpr size_t kStopCheckPages = 64;
+                        for (size_t off = 0; off < total; off += chunk_bytes) {
+                            if (stop_.load(std::memory_order_acquire)) {
+                                cancelled = true;
+                                break;
                             }
-                        } else if (!release_chunks) {
-                            note_touched(touched_in_chunk, total);
+                            const size_t len = std::min(chunk_bytes, total - off);
+                            invoke_span_fn(willneed, base + off, len);
+
+                            size_t touched_in_chunk = 0;
+                            size_t page_idx = 0;
+                            bool stopped = false;
+                            for (size_t i = 0; i < len; i += page_bytes, ++page_idx) {
+                                if ((page_idx & (kStopCheckPages - 1)) == 0 &&
+                                    stop_.load(std::memory_order_acquire)) {
+                                    stopped = true;
+                                    break;
+                                }
+                                acc ^= vbase[off + i];
+                                touched_in_chunk = (len - i > page_bytes) ? (i + page_bytes) : len;
+                            }
+                            if (!stopped && len > 0) {
+                                acc ^= vbase[off + len - 1];
+                                touched_in_chunk = len;
+                            }
+                            if (touched_in_chunk > 0) {
+                                const uintptr_t touched_hi =
+                                    reinterpret_cast<uintptr_t>(base + off) + touched_in_chunk;
+                                if (touched_hi > last_touched_hi) last_touched_hi = touched_hi;
+                                if (release_chunks && !table_pages.empty()) {
+                                    const uintptr_t chunk_end =
+                                        std::min(table_pages.end, touched_hi - (touched_hi % page_bytes));
+                                    if (chunk_end > released_end) {
+                                        invoke_span_fn(release, reinterpret_cast<const uint8_t*>(released_end),
+                                                       static_cast<size_t>(chunk_end - released_end));
+                                        released_end = chunk_end;
+                                    }
+                                } else if (!release_chunks) {
+                                    note_touched(touched_in_chunk, total);
+                                }
+                            }
+                            if (stopped) {
+                                cancelled = true;
+                                break;
+                            }
                         }
+                        if (cancelled) {
+                            result = WarmResult::kCancelled;
+                        } else if (release_chunks && !table_pages.empty() && last_touched_hi > released_end) {
+                            const uintptr_t fin_end =
+                                std::min(table_pages.end, round_up_uintptr(last_touched_hi, page_bytes));
+                            if (fin_end > released_end) {
+                                invoke_span_fn(release, reinterpret_cast<const uint8_t*>(released_end),
+                                               static_cast<size_t>(fin_end - released_end));
+                                released_end = fin_end;
+                            }
+                        }
+                        volatile uint8_t sink = acc;
+                        (void) sink;
+                    } catch (...) {
+                        result = WarmResult::kFailed;
                     }
-                    if (stopped) break;
                 }
-                if (release_chunks && !table_pages.empty() && last_touched_hi > released_end) {
-                    const uintptr_t fin_end = std::min(table_pages.end, round_up_uintptr(last_touched_hi, page_bytes));
-                    if (fin_end > released_end) {
-                        invoke_span_fn(release, reinterpret_cast<const uint8_t*>(released_end),
-                                       static_cast<size_t>(fin_end - released_end));
-                        released_end = fin_end;
-                    }
-                }
-                volatile uint8_t sink = acc;
-                (void) sink;
+                last_result_.store(static_cast<int>(result), std::memory_order_release);
+                invoke_done_fn(done, result);
             });
         } catch (...) {
             running_.store(false, std::memory_order_release);
             throw;
         }
         return true;
+    }
+
+    template <class WillNeedFn, class ReleaseChunkFn>
+    bool start(const uint8_t* base, size_t total, size_t page_bytes, size_t chunk_bytes,
+               WillNeedFn willneed_fn, ReleaseChunkFn release_chunk_fn) {
+        return start(base, total, page_bytes, chunk_bytes, std::move(willneed_fn),
+                     std::move(release_chunk_fn), nullptr);
+    }
+
+    WarmResult result() const noexcept {
+        return static_cast<WarmResult>(last_result_.load(std::memory_order_acquire));
     }
 
     // Signals any running warmer thread to exit and joins it. Idempotent and thread-safe.
@@ -226,6 +292,17 @@ private:
         }
     }
 
+    template <class Fn>
+    static void invoke_done_fn(Fn& fn, WarmResult result) {
+        if constexpr (!std::is_same_v<std::decay_t<Fn>, std::nullptr_t>) {
+            if constexpr (std::is_convertible_v<Fn, bool>) {
+                if (fn) fn(result);
+            } else {
+                fn(result);
+            }
+        }
+    }
+
     static uintptr_t round_up_uintptr(uintptr_t v, size_t pg) noexcept {
         if (pg <= 1) return v;
         const uintptr_t rem = v % pg;
@@ -238,6 +315,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
     std::atomic<size_t> touched_bytes_{0};
+    std::atomic<int> last_result_{0};
     std::thread thread_;
 };
 

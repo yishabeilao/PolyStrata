@@ -6240,43 +6240,47 @@ void Qwen4::on_loaded() {
 }
 
 void Qwen4::reset_ple_warm_state() noexcept {
-    ple_warm_base_ = nullptr;
-    ple_warm_total_ = 0;
-    ple_warm_in_progress_ = false;
-    ple_warm_complete_ = false;
+    // Explicit mapping-lifetime invalidation: bump the generation so any older pass cannot be
+    // mistaken for the current mapping even if the same mmap address/size is reused.
+    ple_warm_.invalidate();
 }
 
 void Qwen4::start_ple_warmer() {
     if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0)
         return;
+    // Rollback flag: only the exact value "0" disables warming; any other value leaves it enabled.
+    // STRATA_PLE_WARM_WAIT=0 defers the wait to background; STRATA_PLE_WARM_WAIT_MS bounds the wait.
     if (const char* warm = std::getenv("STRATA_PLE_WARM"); warm && std::strcmp(warm, "0") == 0) {
         std::fprintf(stderr, "strata-poly: PLE warm skipped: disabled by STRATA_PLE_WARM=0\n");
         return;
     }
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
-    const bool same_mapping = (ple_warm_base_ == ple_table_ && ple_warm_total_ == total);
-    if (same_mapping && (ple_warm_complete_ || ple_warm_in_progress_) && !ple_warmer_.active()) {
-        if (ple_warm_in_progress_) {  // finished in the background after an earlier timeout/deferred wait
-            ple_warmer_.wait();
-            ple_warm_in_progress_ = false;
-            ple_warm_complete_ = true;
-        }
-        std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
-                     (double) total / (double) (size_t(1) << 30));
-        return;
-    }
-    if (same_mapping && ple_warm_complete_) {
-        std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
-                     (double) total / (double) (size_t(1) << 30));
-        return;
-    }
+    const double gib = (double) (size_t(1) << 30);
     if (ple_warmer_.active()) {
         std::fprintf(stderr, "strata-poly: PLE warm skipped: already running\n");
         return;
     }
-    if (!same_mapping && (ple_warm_in_progress_ || ple_warm_complete_)) {
+    if (ple_warm_.same_generation()) {
+        if (ple_warm_.in_progress.load(std::memory_order_acquire)) {
+            // The pass finished between active() and here; join it so its completion callback runs.
+            ple_warmer_.wait();
+            if (ple_warm_.in_progress.load(std::memory_order_acquire)) {
+                ple_warm_.mark_finished(ple_warmer_.result());
+            }
+            if (ple_warm_.complete.load(std::memory_order_acquire)) {
+                std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
+                             (double) total / gib);
+                return;
+            }
+            // A cancelled or failed pass leaves complete=false; fall through and retry warming.
+        } else if (ple_warm_.complete.load(std::memory_order_acquire)) {
+            std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
+                         (double) total / gib);
+            return;
+        }
+    } else if (ple_warmer_.result() != PleWarmer::WarmResult::kNone) {
+        // A finished pass from an invalidated mapping generation: join it before a fresh start.
         ple_warmer_.wait();
-        reset_ple_warm_state();
     }
     const size_t pending_cold = pending_cold_expert_ram_bytes();
 #if defined(_WIN32)
@@ -6293,7 +6297,6 @@ void Qwen4::start_ple_warmer() {
     const size_t conv_cache = conversation_cache_ram_bytes();
     const size_t headroom = kPleWarmHeadroomBytes;
 #endif
-    const double gib = (double) (size_t(1) << 30);
     if (!should_warm_ple_table(avail, total, pending_cold, conv_cache, headroom)) {
         std::fprintf(stderr,
                      "strata-poly: PLE warm skipped: insufficient headroom (avail %.1f GiB, table %.1f GiB, "
@@ -6304,19 +6307,42 @@ void Qwen4::start_ple_warmer() {
     }
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
+    const auto warm_t0 = std::chrono::steady_clock::now();
+    auto on_done = [this, warm_t0](PleWarmer::WarmResult result) {
+        ple_warm_.mark_finished(result);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_t0).count();
+        switch (result) {
+            case PleWarmer::WarmResult::kCompleted:
+                std::fprintf(stderr, "strata-poly: PLE warm completed in %.0f ms\n", ms);
+                break;
+            case PleWarmer::WarmResult::kCancelled:
+                std::fprintf(stderr, "strata-poly: PLE warm cancelled after %.0f ms\n", ms);
+                break;
+            case PleWarmer::WarmResult::kFailed:
+                std::fprintf(stderr, "strata-poly: PLE warm failed after %.0f ms\n", ms);
+                break;
+            default:
+                break;
+        }
+    };
+    ple_warm_.mark_started();
+    bool started = false;
 #if defined(_WIN32)
     // On Windows, release each warmed chunk from the active Working Set to the Standby List so
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    const bool started = ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
+    started = ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk, on_done);
+#else
+    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
+    started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr, on_done);
+#endif
     if (!started) {
+        ple_warm_.mark_finished(PleWarmer::WarmResult::kFailed);
         std::fprintf(stderr, "strata-poly: PLE warm skipped: warmer did not start\n");
         return;
     }
-    ple_warm_base_ = ple_table_;
-    ple_warm_total_ = total;
-    ple_warm_in_progress_ = true;
-    ple_warm_complete_ = false;
+#if defined(_WIN32)
     std::fprintf(stderr, "strata-poly: PLE warm started: %.1f GiB in %zu MiB chunks (avail %.1f GiB)\n",
                  (double) total / gib, kChunk >> 20, (double) avail / gib);
     // Windows has no MADV_RANDOM equivalent, so a prompt that races the warmer faults random rows
@@ -6327,68 +6353,49 @@ void Qwen4::start_ple_warmer() {
         std::fprintf(stderr, "strata-poly: PLE warm continuing in background: STRATA_PLE_WARM_WAIT=0\n");
         return;
     }
-    size_t wait_ms = 30000;
+    size_t wait_ms = kPleWarmWaitDefaultMs;
     if (const char* raw = std::getenv("STRATA_PLE_WARM_WAIT_MS")) {
-        char* end = nullptr;
-        const unsigned long long v = std::strtoull(raw, &end, 10);
-        if (end != raw && *end == '\0')
-            wait_ms = (size_t) v;
-        else
+        bool valid = false, clamped = false;
+        wait_ms = parse_ple_warm_wait_ms(raw, &valid, &clamped);
+        if (!valid)
             std::fprintf(stderr, "strata-poly: PLE warm wait timeout invalid '%s'; using %zu ms\n", raw, wait_ms);
+        else if (clamped)
+            std::fprintf(stderr, "strata-poly: PLE warm wait timeout clamped to %zu ms from '%s'\n", wait_ms, raw);
     }
-    const auto t0 = std::chrono::steady_clock::now();
     const bool done = ple_warmer_.wait_for(wait_ms);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (done) {
-        ple_warm_in_progress_ = false;
-        ple_warm_complete_ = true;
-        std::fprintf(stderr, "strata-poly: PLE warm completed in %.0f ms\n", ms);
-    } else {
-        std::fprintf(stderr,
-                     "strata-poly: PLE warm still running after %.0f ms (timeout %zu ms); continuing in background\n",
-                     ms, wait_ms);
-    }
+    if (!done)
+        std::fprintf(stderr, "strata-poly: PLE warm still running after timeout %zu ms; continuing in background\n",
+                     wait_ms);
 #else
-    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
-    const bool started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
-    if (started) {
-        ple_warm_base_ = ple_table_;
-        ple_warm_total_ = total;
-        ple_warm_in_progress_ = true;
-        ple_warm_complete_ = false;
-        std::fprintf(stderr, "strata-poly: PLE warm started asynchronously: %.1f GiB\n", (double) total / gib);
-    }
+    std::fprintf(stderr, "strata-poly: PLE warm started asynchronously: %.1f GiB\n", (double) total / gib);
 #endif
 }
 
 void Qwen4::stop_ple_warmer() {
-    const bool was_running = ple_warm_in_progress_;
+    // stop() joins an active pass; its completion callback logs cancellation/result and updates state.
+    // A pass that already completed keeps its completed result and is never logged as cancelled.
     ple_warmer_.stop();
-    if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
     reset_ple_warm_state();
 }
 
 size_t Qwen4::drop_ple_pages(size_t target_bytes) {
     if (target_bytes == 0 || !has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 ||
         ple_row_bytes_ == 0) {
-        const bool was_running = ple_warm_in_progress_;
         ple_warmer_.stop();
-        if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
         reset_ple_warm_state();
         return 0;
     }
 #if defined(STRATA_GPU_METAL)
     if (d_ple_table_) {
-        const bool was_running = ple_warm_in_progress_;
         ple_warmer_.stop();
-        if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
         reset_ple_warm_state();
         return 0;
     }
 #endif
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
     const bool force = (target_bytes == SIZE_MAX);
-    const bool had_warm = ple_warm_in_progress_ || ple_warm_complete_;
+    const bool had_warm = ple_warm_.in_progress.load(std::memory_order_acquire) ||
+                          ple_warm_.complete.load(std::memory_order_acquire);
     const size_t dropped = ple_warmer_.drop_pages(
         ple_table_, total, force, [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); });
     if (had_warm)
