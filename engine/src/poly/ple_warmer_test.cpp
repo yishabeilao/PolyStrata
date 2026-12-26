@@ -491,6 +491,13 @@ void test_wait_for_callback_and_warm_state() {
     }
 }
 
+#if defined(_WIN32)
+BOOL WINAPI ple_test_prefetch_fail(HANDLE, ULONG_PTR, detail::PlePrefetchMemoryRange*, ULONG) {
+    SetLastError(87ul);  // ERROR_INVALID_PARAMETER
+    return FALSE;
+}
+#endif
+
 void test_windows_pvm_prefetch_control() {
 #if defined(_WIN32)
     constexpr size_t kPg = 4096;
@@ -527,44 +534,88 @@ void test_windows_pvm_prefetch_control() {
 
     std::vector<uint8_t> buf(2 * kPg, 0);
 
-    // PVM off via STRATA_PLE_PVM=0: resolution disabled, no API calls counted.
-    _putenv_s("STRATA_PLE_PVM", "0");
-    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "");
-    ple_prefetch_reset_for_test();
-    ple_advise_willneed(buf.data(), buf.size());
-    PlePrefetchStats st = ple_prefetch_stats();
-    CHECK(!st.enabled);
-    CHECK(st.calls == 0);
-    CHECK(st.failures == 0);
-    CHECK(st.last_error == 0);
+    // Injected resolution failure (symbol missing): unavailable backend is a no-op, counters stay 0.
+    {
+        const auto unavailable = detail::ple_prefetch_build_backend(nullptr, false, false);
+        CHECK(unavailable.kind == detail::PlePrefetchKind::kUnavailable);
+        PlePrefetchPass pass;
+        ple_prefetch_apply(unavailable, buf.data(), buf.size(), pass);
+        const PlePrefetchStats st = ple_prefetch_stats(unavailable, pass);
+        CHECK(!st.enabled);
+        CHECK(st.calls == 0);
+        CHECK(st.failures == 0);
+        CHECK(st.last_error == 0);
+    }
 
-    // Simulated call failure: each eligible range increments calls/failures and records error code.
-    _putenv_s("STRATA_PLE_PVM", "");
-    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "1");
-    ple_prefetch_reset_for_test();
-    ple_advise_willneed(buf.data(), buf.size());
-    st = ple_prefetch_stats();
-    CHECK(st.enabled);
-    CHECK(st.calls == 1);
-    CHECK(st.failures == 1);
-    CHECK(st.last_error == 87ul);
-    ple_advise_willneed(buf.data(), buf.size());
-    st = ple_prefetch_stats();
-    CHECK(st.calls == 2);
-    CHECK(st.failures == 2);
+    // Disabled-by-env backend (STRATA_PLE_PVM=0 equivalent): no API calls.
+    {
+        const auto disabled = detail::ple_prefetch_build_backend(nullptr, true, false);
+        CHECK(disabled.kind == detail::PlePrefetchKind::kDisabledByEnv);
+        PlePrefetchPass pass;
+        ple_prefetch_apply(disabled, buf.data(), buf.size(), pass);
+        const PlePrefetchStats st = ple_prefetch_stats(disabled, pass);
+        CHECK(!st.enabled);
+        CHECK(st.calls == 0);
+        CHECK(st.failures == 0);
+        CHECK(st.last_error == 0);
+    }
 
-    // Sub-page range is skipped before the API (no call, no failure).
-    ple_prefetch_reset_for_test();
-    ple_advise_willneed(reinterpret_cast<const uint8_t*>(0x20000040u), 64);
-    st = ple_prefetch_stats();
-    CHECK(st.enabled);
-    CHECK(st.calls == 0);
-    CHECK(st.failures == 0);
+    // Injected API failure: each eligible range increments calls/failures and records last_error.
+    {
+        const auto failing = detail::ple_prefetch_build_backend(&ple_test_prefetch_fail, false, false);
+        CHECK(failing.kind == detail::PlePrefetchKind::kEnabled);
+        PlePrefetchPass pass;
+        ple_prefetch_apply(failing, buf.data(), buf.size(), pass);
+        PlePrefetchStats st = ple_prefetch_stats(failing, pass);
+        CHECK(st.enabled);
+        CHECK(st.calls == 1);
+        CHECK(st.failures == 1);
+        CHECK(st.last_error == 87ul);
+        ple_prefetch_apply(failing, buf.data(), buf.size(), pass);
+        st = ple_prefetch_stats(failing, pass);
+        CHECK(st.calls == 2);
+        CHECK(st.failures == 2);
+        // Sub-page range is skipped before the API (no call, no failure).
+        ple_prefetch_apply(failing, reinterpret_cast<const uint8_t*>(0x20000040u), 64, pass);
+        st = ple_prefetch_stats(failing, pass);
+        CHECK(st.calls == 2);
+        CHECK(st.failures == 2);
+        CHECK(st.last_error == 87ul);
+    }
 
-    // Restore default env/state for any later test.
-    _putenv_s("STRATA_PLE_PVM", "");
-    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "");
-    ple_prefetch_reset_for_test();
+    // Per-pass isolation + atomic counting: concurrent calls accumulate on one pass only, and a
+    // second pass starts at zero (no process-global mutable counters).
+    {
+        const auto failing = detail::ple_prefetch_build_backend(&ple_test_prefetch_fail, false, false);
+        PlePrefetchPass shared;
+        constexpr int kThreads = 4;
+        constexpr int kPerThread = 100;
+        std::vector<std::thread> workers;
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&]() {
+                for (int i = 0; i < kPerThread; ++i)
+                    ple_prefetch_apply(failing, buf.data(), buf.size(), shared);
+            });
+        }
+        for (auto& w : workers) w.join();
+        PlePrefetchStats st = ple_prefetch_stats(failing, shared);
+        CHECK(st.calls == static_cast<unsigned long long>(kThreads * kPerThread));
+        CHECK(st.failures == static_cast<unsigned long long>(kThreads * kPerThread));
+        CHECK(st.last_error == 87ul);
+        PlePrefetchPass other;
+        CHECK(ple_prefetch_stats(failing, other).calls == 0);
+        CHECK(ple_prefetch_stats(failing, other).failures == 0);
+    }
+
+    // Live env resolution branch: STRATA_PLE_PVM=0 must disable; default must be enabled.
+    {
+        const auto& live = detail::ple_prefetch_backend();
+        const char* off = std::getenv("STRATA_PLE_PVM");
+        if (off && std::strcmp(off, "0") == 0)
+            CHECK(live.kind == detail::PlePrefetchKind::kDisabledByEnv);
+        else
+            CHECK(live.kind == detail::PlePrefetchKind::kEnabled);
+    }
 #else
     (void) 0;
 #endif

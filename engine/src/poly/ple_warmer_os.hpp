@@ -3,6 +3,7 @@
 #include "ple_warmer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -41,8 +42,6 @@ inline size_t ple_os_page_bytes() noexcept {
     return pg;
 }
 
-// PVM call accounting, accumulated since resolution (one-time resolution log is emitted by the
-// first ple_advise_willneed() call; qwen4 logs the counters when a warm pass completes).
 struct PlePrefetchStats {
     unsigned long long calls = 0;
     unsigned long long failures = 0;
@@ -51,6 +50,15 @@ struct PlePrefetchStats {
 };
 
 #if defined(_WIN32)
+// Per-warm-pass PVM counters. Owned by the caller (qwen4 creates one shared_ptr per warm pass and
+// captures it in both willneed and completion callbacks), so concurrent or overlapping Qwen4
+// instances never share counters. Atomics make the counters safe to read from any thread.
+struct PlePrefetchPass {
+    std::atomic<unsigned long long> calls{0};
+    std::atomic<unsigned long long> failures{0};
+    std::atomic<unsigned long> last_error{0};
+};
+
 namespace detail {
 // Self-contained copy of WIN32_MEMORY_RANGE_ENTRY so this header still compiles with pre-Win8 SDK
 // headers / MinGW / clang-cl; the API is resolved dynamically at runtime.
@@ -59,18 +67,52 @@ struct PlePrefetchMemoryRange {
     SIZE_T NumberOfBytes;
 };
 using PlePrefetchVirtualMemoryFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PlePrefetchMemoryRange*, ULONG);
-struct PlePrefetchState {
+
+enum class PlePrefetchKind : uint8_t { kDisabledByEnv = 0, kUnavailable, kEnabled };
+
+// Immutable after construction. Resolved once per process through a function-local static
+// (C++11 magic static = thread-safe one-time initialization) and only read afterwards.
+struct PlePrefetchBackend {
     PlePrefetchVirtualMemoryFn fn = nullptr;
-    bool resolved = false;
-    bool disabled_by_env = false;
-    bool test_fail = false;
-    unsigned long long calls = 0;
-    unsigned long long failures = 0;
-    unsigned long last_error = 0;
+    PlePrefetchKind kind = PlePrefetchKind::kUnavailable;
 };
-inline PlePrefetchState& ple_prefetch_state() noexcept {
-    static PlePrefetchState s;
-    return s;
+
+inline PlePrefetchBackend ple_prefetch_build_backend(PlePrefetchVirtualMemoryFn found_fn,
+                                                     bool disabled_by_env, bool emit_log) noexcept {
+    PlePrefetchBackend b;
+    if (disabled_by_env) {
+        b.kind = PlePrefetchKind::kDisabledByEnv;
+        if (emit_log) std::fprintf(stderr, "strata-poly: PLE warm prefetch: disabled by STRATA_PLE_PVM=0\n");
+        return b;
+    }
+    b.fn = found_fn;
+    if (!b.fn) {
+        b.kind = PlePrefetchKind::kUnavailable;
+        if (emit_log)
+            std::fprintf(stderr,
+                         "strata-poly: PLE warm prefetch: unavailable (PrefetchVirtualMemory not found); using page-touch warming\n");
+        return b;
+    }
+    b.kind = PlePrefetchKind::kEnabled;
+    if (emit_log) std::fprintf(stderr, "strata-poly: PLE warm prefetch: enabled (PrefetchVirtualMemory)\n");
+    return b;
+}
+
+inline const PlePrefetchBackend& ple_prefetch_backend() noexcept {
+    static const PlePrefetchBackend b = []() -> PlePrefetchBackend {
+        const char* off = std::getenv("STRATA_PLE_PVM");
+        const bool disabled = off && std::strcmp(off, "0") == 0;
+        PlePrefetchVirtualMemoryFn fn = nullptr;
+        if (!disabled) {
+            const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (k32) {
+                fn = reinterpret_cast<PlePrefetchVirtualMemoryFn>(
+                    reinterpret_cast<void*>(GetProcAddress(k32, "PrefetchVirtualMemory")));
+            }
+        }
+        return ple_prefetch_build_backend(fn, disabled, true);
+    }();
+    return b;
 }
 }  // namespace detail
 
@@ -80,91 +122,56 @@ inline PlePageRange ple_prefetch_pages(const uint8_t* p, size_t n, size_t pg) no
     return ple_interior_pages(p, n, pg);
 }
 
-inline detail::PlePrefetchState& ple_prefetch_resolve() noexcept {
-    auto& st = detail::ple_prefetch_state();
-    if (st.resolved) return st;
-    st.resolved = true;
-    const char* off = std::getenv("STRATA_PLE_PVM");
-    if (off && std::strcmp(off, "0") == 0) {
-        st.disabled_by_env = true;
-        std::fprintf(stderr, "strata-poly: PLE warm prefetch: disabled by STRATA_PLE_PVM=0\n");
-        return st;
-    }
-    // Test hook: forces the API call path to fail (with ERROR_INVALID_PARAMETER) so tests cover
-    // call-failure accounting without relying on an OS error. Never set in production.
-    const char* tf = std::getenv("STRATA_TEST_PLE_PVM_FAIL");
-    st.test_fail = tf && std::strcmp(tf, "1") == 0;
-    const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    st.fn = k32 ? reinterpret_cast<detail::PlePrefetchVirtualMemoryFn>(reinterpret_cast<void*>(
-                     GetProcAddress(k32, "PrefetchVirtualMemory")))
-               : nullptr;
-    if (!st.fn) {
-        std::fprintf(stderr, "strata-poly: PLE warm prefetch: unavailable (PrefetchVirtualMemory not found); using page-touch warming\n");
-    } else if (st.test_fail) {
-        std::fprintf(stderr, "strata-poly: PLE warm prefetch: enabled (PrefetchVirtualMemory; STRATA_TEST_PLE_PVM_FAIL=1)\n");
-    } else {
-        std::fprintf(stderr, "strata-poly: PLE warm prefetch: enabled (PrefetchVirtualMemory)\n");
-    }
-    return st;
-}
-
-inline PlePrefetchStats ple_prefetch_stats() noexcept {
-    const auto& st = detail::ple_prefetch_state();
+inline PlePrefetchStats ple_prefetch_stats(const detail::PlePrefetchBackend& backend,
+                                           const PlePrefetchPass& pass) noexcept {
     PlePrefetchStats out;
-    out.calls = st.calls;
-    out.failures = st.failures;
-    out.last_error = st.last_error;
-    out.enabled = st.resolved && st.fn != nullptr && !st.disabled_by_env;
+    out.calls = pass.calls.load(std::memory_order_relaxed);
+    out.failures = pass.failures.load(std::memory_order_relaxed);
+    out.last_error = pass.last_error.load(std::memory_order_relaxed);
+    out.enabled = backend.kind == detail::PlePrefetchKind::kEnabled;
     return out;
 }
 
-inline void ple_prefetch_reset_counts() noexcept {
-    auto& st = detail::ple_prefetch_state();
-    st.calls = 0;
-    st.failures = 0;
-    st.last_error = 0;
+inline PlePrefetchStats ple_prefetch_stats(const PlePrefetchPass& pass) noexcept {
+    return ple_prefetch_stats(detail::ple_prefetch_backend(), pass);
 }
 
-// Test-only: clears resolution, env/toggle capture and counters so a test can exercise the
-// disabled/failure/enabled paths in one process. Not called by production code.
-inline void ple_prefetch_reset_for_test() noexcept {
-    detail::ple_prefetch_state() = detail::PlePrefetchState{};
-}
-#endif
-
-inline void ple_advise_willneed(const uint8_t* p, size_t n) noexcept {
-#if defined(_WIN32)
-    if (!p || n == 0) return;
-    auto& st = ple_prefetch_resolve();
-    if (st.disabled_by_env || !st.fn) return;
+// Submits one PrefetchVirtualMemory hint for the page-aligned interior pages of [p, p + n) using the
+// supplied immutable backend. Does not allocate, write, or retain pointers; safe on any thread.
+inline void ple_prefetch_apply(const detail::PlePrefetchBackend& backend, const uint8_t* p, size_t n,
+                               PlePrefetchPass& pass) noexcept {
+    if (!p || n == 0 || backend.kind != detail::PlePrefetchKind::kEnabled || !backend.fn) return;
     const PlePageRange r = ple_prefetch_pages(p, n, ple_os_page_bytes());
     if (r.empty()) return;
-    ++st.calls;
-    if (st.test_fail) {
-        ++st.failures;
-        st.last_error = 87ul;  // ERROR_INVALID_PARAMETER: simulated PrefetchVirtualMemory failure
-        return;
-    }
     detail::PlePrefetchMemoryRange range{};
     range.VirtualAddress = reinterpret_cast<void*>(r.begin);
     range.NumberOfBytes = static_cast<SIZE_T>(r.bytes());
+    pass.calls.fetch_add(1, std::memory_order_relaxed);
     SetLastError(0);
-    if (!st.fn(GetCurrentProcess(), 1, &range, 0)) {
-        ++st.failures;
-        st.last_error = static_cast<unsigned long>(GetLastError());
+    if (!backend.fn(GetCurrentProcess(), 1, &range, 0)) {
+        pass.failures.fetch_add(1, std::memory_order_relaxed);
+        pass.last_error.store(static_cast<unsigned long>(GetLastError()), std::memory_order_relaxed);
     }
+}
+
+inline void ple_advise_willneed(const uint8_t* p, size_t n, PlePrefetchPass& pass) noexcept {
+    ple_prefetch_apply(detail::ple_prefetch_backend(), p, n, pass);
+}
 #elif defined(__linux__) || defined(__APPLE__)
+inline void ple_advise_willneed(const uint8_t* p, size_t n) noexcept {
     if (!p || n == 0) return;
     const size_t pg = ple_os_page_bytes();
     const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
     const uintptr_t a = raw - (raw % pg);
     const uintptr_t b = raw + n;
     if (b > a) (void) madvise(reinterpret_cast<void*>(a), static_cast<size_t>(b - a), MADV_WILLNEED);
+}
 #else
+inline void ple_advise_willneed(const uint8_t* p, size_t n) noexcept {
     (void) p;
     (void) n;
-#endif
 }
+#endif
 
 // Releases whole interior mapped pages of [p, p + n) from the process working set / page tables.
 // On Windows, VirtualUnlock on unlocked file-backed mapped pages removes them from the active

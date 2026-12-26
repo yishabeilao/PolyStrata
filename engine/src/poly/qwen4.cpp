@@ -6302,7 +6302,16 @@ void Qwen4::start_ple_warmer() {
     const size_t pg = ple_os_page_bytes();
     const auto warm_t0 = std::chrono::steady_clock::now();
     const uint64_t pass_gen = ple_warm_.begin_pass();
-    auto on_done = [this, pass_gen, warm_t0](PleWarmer::WarmResult result) {
+#if defined(_WIN32)
+    // Per-pass PVM accounting: captured by both callbacks below, so overlapping/cancelled passes or
+    // multiple Qwen4 instances never share counters or race on them.
+    const auto prefetch_pass = std::make_shared<PlePrefetchPass>();
+#endif
+    auto on_done = [this, pass_gen, warm_t0
+#if defined(_WIN32)
+                    , prefetch_pass
+#endif
+    ](PleWarmer::WarmResult result) {
         ple_warm_.finish_pass(pass_gen, result);
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_t0).count();
@@ -6320,7 +6329,7 @@ void Qwen4::start_ple_warmer() {
                 break;
         }
 #if defined(_WIN32)
-        const PlePrefetchStats pvm = ple_prefetch_stats();
+        const PlePrefetchStats pvm = ple_prefetch_stats(*prefetch_pass);
         std::fprintf(stderr, "strata-poly: PLE warm prefetch: calls=%llu failures=%llu last_error=%lu\n",
                      static_cast<unsigned long long>(pvm.calls),
                      static_cast<unsigned long long>(pvm.failures),
@@ -6332,8 +6341,7 @@ void Qwen4::start_ple_warmer() {
     // On Windows, release each warmed chunk from the active Working Set to the Standby List so
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
-    ple_prefetch_reset_counts();
+    auto willneed = [prefetch_pass](const uint8_t* p, size_t n) { ple_advise_willneed(p, n, *prefetch_pass); };
     started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, release_chunk, on_done);
 #else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
