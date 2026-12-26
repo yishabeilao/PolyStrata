@@ -2206,6 +2206,12 @@ def poly_engine(cfg: dict) -> bool:
     return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")   # its name before 10-05
 
 
+def poly_binary_name(exe: str) -> bool:
+    """True for strata-poly builds, including versioned copies `strata-poly_<rev>.exe` (engine-poly/)."""
+    stem = Path(str(exe or "")).stem.lower()
+    return stem in ("strata-poly", "strata-glm") or stem.startswith("strata-poly_")
+
+
 def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     """Optional strata-poly BasinKV sparse KV-cache flags from run config (strictly opt-in; off by default)."""
     if cfg.get("basinkv") is not True:
@@ -9155,7 +9161,7 @@ def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int
 
 
 def _is_poly_binary(cfg: dict, exe: str) -> bool:
-    return poly_engine(cfg) or Path(str(exe or "")).stem.lower() in ("strata-poly", "strata-glm")
+    return poly_engine(cfg) or poly_binary_name(exe)
 
 
 def _is_qwen4_effort_config(cfg: dict, exe: str | None = None, tok=None) -> bool:
@@ -9410,7 +9416,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # (only when the config has no reserve of its own).  strata-poly has no such option: it reads a prompt's pictures
     # whenever a request has them.
     poly = poly_engine(cfg)
-    if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not poly:
+    # versioned strata-poly builds (strata-poly_<rev>.exe) are the same engine and take none of
+    # these options either; keep `poly` itself as before so the rest of this function is unchanged.
+    poly_opts = poly or poly_binary_name(cfg.get("exe") or "")
+    if isinstance(cfg.get("vision"), dict) and "--vision" not in args and not poly_opts:
         args.append("--vision")
         note = "added --vision"
         if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
@@ -9427,7 +9436,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # programs and take it back; "vram_segment_mib" sets the segment size (the engine's default: 512).  strata-poly
     # has neither option and ends at one it does not know: its cache is resized by VRAM as it is (vram_elastic=1 in
     # its INFO line)
-    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args and not poly:
+    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args and not poly_opts:
         args.append("--vram-elastic")
         seg = cfg.get("vram_segment_mib")
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
