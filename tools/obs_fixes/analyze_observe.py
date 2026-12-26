@@ -4,6 +4,8 @@
 Reads observer samples/events JSONL plus optional gateway ledger and summarizes the
 engine-side issues from the 2026-12-26 observation window. Also models a proposed
 shared-prefix disk save throttle using observed token lengths.
+
+Usage: analyze_observe.py --observe-dir <dir> [--ledger <jsonl>] [--json]
 """
 from __future__ import annotations
 
@@ -212,8 +214,8 @@ def render_text(summary: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--observe-dir", default=r"C:\Users\pengbin\AIWorkspace\lightweight\20261226-atomcode-observe")
-    ap.add_argument("--ledger", default=r"E:\LLM\polystrata\PolyStrata-data\unified-entry-20261226\out\unified-ledger.jsonl")
+    ap.add_argument("--observe-dir", required=True, help="directory holding events.jsonl/samples.jsonl")
+    ap.add_argument("--ledger", default=None, help="optional gateway unified-ledger.jsonl")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     d = Path(args.observe_dir)
