@@ -6325,7 +6325,8 @@ void Qwen4::start_ple_warmer() {
     // On Windows, release each warmed chunk from the active Working Set to the Standby List so
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    started = ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk, on_done);
+    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
+    started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, release_chunk, on_done);
 #else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
     started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr, on_done);

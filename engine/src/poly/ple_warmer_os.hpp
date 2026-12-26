@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -39,7 +41,21 @@ inline size_t ple_os_page_bytes() noexcept {
 }
 
 inline void ple_advise_willneed(const uint8_t* p, size_t n) noexcept {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(_WIN32)
+    if (!p || n == 0) return;
+    using PrefetchVirtualMemoryFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PrefetchVirtualMemoryFn prefetch = []() -> PrefetchVirtualMemoryFn {
+        const char* off = std::getenv("STRATA_PLE_PVM");
+        if (off && std::strcmp(off, "0") == 0) return nullptr;
+        return reinterpret_cast<PrefetchVirtualMemoryFn>(reinterpret_cast<void*>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory")));
+    }();
+    if (!prefetch) return;
+    WIN32_MEMORY_RANGE_ENTRY range{};
+    range.VirtualAddress = const_cast<uint8_t*>(p);
+    range.NumberOfBytes = n;
+    (void) prefetch(GetCurrentProcess(), 1, &range, 0);
+#elif defined(__linux__) || defined(__APPLE__)
     if (!p || n == 0) return;
     const size_t pg = ple_os_page_bytes();
     const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
