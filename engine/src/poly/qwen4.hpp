@@ -962,8 +962,10 @@ private:
     void* ffn_xh_ = nullptr;           // cached FP16 xn_ passed from gr_a10(hc_ffn) / Wave 1 (sh_gu) to Wave 3 (moe_a10_gu)
     bool ffn_xq_skipped_ = false;      // true when gr_read_after_write(hc_ffn) skipped Q8_1 quantization for moe_a10
     bool all_layers_moe_combine_ok_ = false;
-    PleWarmer ple_warmer_;
+    // ple_warm_ must outlive ple_warmer_: reverse member destruction stops/joins the warmer thread
+    // (whose done callback touches ple_warm_) before the state is destroyed.
     PleWarmer::PleWarmState ple_warm_;
+    PleWarmer ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 

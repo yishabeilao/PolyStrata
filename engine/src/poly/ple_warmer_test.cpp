@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -371,6 +372,9 @@ void test_real_os_file_mmap_standby_release() {
 
 void test_wait_for_callback_and_warm_state() {
     std::vector<uint8_t> buf(size_t(16) << 20, 1);
+    auto wait_until = [](const std::atomic<bool>& flag) {
+        while (!flag.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
     {
         PleWarmer w;
         std::atomic<int> cb_result{-1};
@@ -382,18 +386,17 @@ void test_wait_for_callback_and_warm_state() {
         CHECK(!w.active());
     }
     {
-        // Timeout: a slow release keeps the pass active past wait_for's deadline; the callback later
-        // reports completion once the pass finishes.
+        // Timeout: the release barrier blocks until the test observes wait_for(5) returning false.
         PleWarmer w;
         std::atomic<int> cb_result{-1};
-        std::atomic<bool> gate{false};
-        auto release_slow = [&](const uint8_t*, size_t) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-            while (!gate.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::atomic<bool> entered{false}, gate{false};
+        auto release_block = [&](const uint8_t*, size_t) {
+            entered.store(true, std::memory_order_release);
+            while (!gate.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         };
         auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
-        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, release_slow, done));
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, release_block, done));
+        wait_until(entered);
         CHECK(!w.wait_for(5));
         CHECK(w.active());
         CHECK(cb_result.load(std::memory_order_acquire) == -1);
@@ -403,38 +406,87 @@ void test_wait_for_callback_and_warm_state() {
         CHECK(w.result() == PleWarmer::WarmResult::kCompleted);
     }
     {
-        // Cancellation: stop() during a slow pass reports cancelled through the callback/result.
+        // Cancellation barrier: start stop() in a helper thread, wait until stop is requested, then
+        // release the blocked chunk; callback/wait_for observe kCancelled once the join completes.
         PleWarmer w;
         std::atomic<int> cb_result{-1};
-        auto release_slow = [](const uint8_t*, size_t) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::atomic<bool> entered{false}, gate{false};
+        auto release_block = [&](const uint8_t*, size_t) {
+            entered.store(true, std::memory_order_release);
+            while (!gate.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         };
         auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
-        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(4) << 20, nullptr, release_slow, done));
-        CHECK(!w.wait_for(1));
-        w.stop();
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, release_block, done));
+        wait_until(entered);
+        std::thread stopper([&] { w.stop(); });
+        while (!w.stop_requested()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        gate.store(true, std::memory_order_release);
+        stopper.join();
+        CHECK(w.wait_for(5000));
         CHECK(cb_result.load(std::memory_order_acquire) == (int) PleWarmer::WarmResult::kCancelled);
         CHECK(w.result() == PleWarmer::WarmResult::kCancelled);
         CHECK(!w.active());
     }
     {
-        // Generation-based mapping invalidation and stale-callback rejection.
-        PleWarmer::PleWarmState st;
-        CHECK(st.same_generation() && !st.in_progress && !st.complete);
-        st.mark_started();
-        CHECK(st.same_generation() && st.in_progress && !st.complete);
-        st.mark_finished(PleWarmer::WarmResult::kCompleted);
-        CHECK(!st.in_progress && st.complete);
+        // A throwing release callback must end as kFailed and still invoke the completion callback.
+        PleWarmer w;
+        std::atomic<int> cb_result{-1};
+        auto throw_release = [](const uint8_t*, size_t) { throw std::runtime_error("release failed"); };
+        auto done = [&](PleWarmer::WarmResult r) { cb_result.store((int) r, std::memory_order_release); };
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, throw_release, done));
+        CHECK(w.wait_for(5000));
+        CHECK(cb_result.load(std::memory_order_acquire) == (int) PleWarmer::WarmResult::kFailed);
+        CHECK(w.result() == PleWarmer::WarmResult::kFailed);
+        CHECK(!w.active());
+    }
+    {
+        // A throwing done callback must be swallowed in the warmer thread; result remains kCompleted.
+        PleWarmer w;
+        std::atomic<bool> threw{false};
+        auto bad_done = [&](PleWarmer::WarmResult) {
+            threw.store(true, std::memory_order_release);
+            throw std::runtime_error("callback failed");
+        };
+        CHECK(w.start(buf.data(), buf.size(), 4096, size_t(8) << 20, nullptr, nullptr, bad_done));
+        CHECK(w.wait_for(5000));
+        CHECK(threw.load(std::memory_order_acquire));
+        CHECK(w.result() == PleWarmer::WarmResult::kCompleted);
+        CHECK(!w.active());
+    }
+    {
+        // PleWarmState: single mutex-guarded phase (no double-false window), generation invalidation,
+        // and immutable pass token so an old pass cannot finish a newly started pass (D1/D2/D3).
+        using St = PleWarmer::PleWarmState;
+        using Ph = St::Phase;
+        St st;
+        CHECK(st.snapshot().phase == Ph::kIdle && st.snapshot().generation == 0);
+        const uint64_t g1 = st.begin_pass();
+        CHECK(g1 == 0 && st.snapshot().phase == Ph::kInProgress && st.snapshot().pass_generation == 0);
+        st.finish_pass(g1, PleWarmer::WarmResult::kCompleted);
+        CHECK(st.snapshot().phase == Ph::kComplete);
         st.invalidate();
-        CHECK(!st.same_generation() && !st.in_progress && !st.complete);
-        st.mark_finished(PleWarmer::WarmResult::kCompleted);  // stale callback must be ignored
-        CHECK(!st.complete);
-        st.mark_started();
-        st.mark_finished(PleWarmer::WarmResult::kCancelled);
-        CHECK(!st.in_progress && !st.complete);
-        st.mark_started();
-        st.mark_finished(PleWarmer::WarmResult::kFailed);
-        CHECK(!st.in_progress && !st.complete);
+        CHECK(st.snapshot().phase == Ph::kIdle && st.snapshot().generation == 1);
+        st.finish_pass(g1, PleWarmer::WarmResult::kCompleted);  // stale old pass ignored
+        CHECK(st.snapshot().phase == Ph::kIdle);
+        const uint64_t g2 = st.begin_pass();
+        CHECK(g2 == 1);
+        st.finish_pass(g1, PleWarmer::WarmResult::kCompleted);  // old pass must not finish new pass
+        CHECK(st.snapshot().phase == Ph::kInProgress);
+        st.finish_pass(g2, PleWarmer::WarmResult::kCancelled);
+        CHECK(st.snapshot().phase == Ph::kIdle);
+        const uint64_t g3 = st.begin_pass();
+        CHECK(g3 == 1);
+        st.finish_pass(g3, PleWarmer::WarmResult::kFailed);
+        CHECK(st.snapshot().phase == Ph::kIdle);
+        // Serialized concurrent finish/invalidate: state is always one coherent enum value.
+        for (int i = 0; i < 200; ++i) {
+            const uint64_t g = st.begin_pass();
+            std::thread t([&] { st.finish_pass(g, PleWarmer::WarmResult::kCompleted); });
+            if (i & 1) st.invalidate();
+            t.join();
+            const auto snap = st.snapshot();
+            CHECK(snap.phase == Ph::kIdle || snap.phase == Ph::kComplete);
+        }
     }
 }
 

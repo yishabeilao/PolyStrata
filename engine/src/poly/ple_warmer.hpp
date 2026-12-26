@@ -70,32 +70,43 @@ public:
 
     enum class WarmResult : uint8_t { kNone = 0, kCompleted, kCancelled, kFailed };
 
-    // Per-mapping warm lifecycle: generation bumps on explicit invalidation (load/drop/stop), so an
-    // old background pass can never be mistaken for the current mapping even if the same mmap address
-    // and size are reused.
+    // Per-mapping warm lifecycle. All transitions and the generation counter are guarded by mu, so
+    // the warmer completion callback (warmer thread) and load/stop/drop invalidation (lifecycle
+    // threads) never race, and a state change publishes one coherent phase (no in_progress/complete
+    // double-false window). finish_pass() also checks the immutable pass generation token so an old
+    // pass can never complete a newly started pass after invalidate().
     struct PleWarmState {
-        uint64_t generation = 0;
-        std::atomic<uint64_t> pass_generation{0};
-        std::atomic<bool> in_progress{false};
-        std::atomic<bool> complete{false};
+        enum class Phase : uint8_t { kIdle = 0, kInProgress, kComplete };
+        struct Snapshot {
+            uint64_t generation = 0;
+            uint64_t pass_generation = 0;
+            Phase phase = Phase::kIdle;
+        };
 
-        void invalidate() noexcept {
+        mutable std::mutex mu;
+        uint64_t generation = 0;
+        uint64_t pass_generation = 0;
+        Phase phase = Phase::kIdle;
+
+        Snapshot snapshot() const {
+            std::lock_guard<std::mutex> lk(mu);
+            return Snapshot{generation, pass_generation, phase};
+        }
+        void invalidate() {
+            std::lock_guard<std::mutex> lk(mu);
             ++generation;
-            in_progress.store(false, std::memory_order_release);
-            complete.store(false, std::memory_order_release);
+            phase = Phase::kIdle;
         }
-        bool same_generation() const noexcept {
-            return pass_generation.load(std::memory_order_acquire) == generation;
+        uint64_t begin_pass() {
+            std::lock_guard<std::mutex> lk(mu);
+            pass_generation = generation;
+            phase = Phase::kInProgress;
+            return pass_generation;
         }
-        void mark_started() noexcept {
-            pass_generation.store(generation, std::memory_order_release);
-            in_progress.store(true, std::memory_order_release);
-            complete.store(false, std::memory_order_release);
-        }
-        void mark_finished(WarmResult result) noexcept {
-            if (pass_generation.load(std::memory_order_acquire) != generation) return;
-            in_progress.store(false, std::memory_order_release);
-            complete.store(result == WarmResult::kCompleted, std::memory_order_release);
+        void finish_pass(uint64_t pass_gen, WarmResult result) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (pass_gen != pass_generation || pass_gen != generation) return;
+            phase = (result == WarmResult::kCompleted) ? Phase::kComplete : Phase::kIdle;
         }
     };
 
@@ -114,6 +125,7 @@ public:
             thread_.join();
         }
         stop_.store(false, std::memory_order_release);
+        last_result_.store(static_cast<int>(WarmResult::kNone), std::memory_order_release);
         running_.store(true, std::memory_order_release);
         const bool release_chunks = has_span_fn(release_chunk_fn);
         try {
@@ -121,7 +133,6 @@ public:
                                    willneed = std::move(willneed_fn),
                                    release = std::move(release_chunk_fn),
                                    done = std::move(done_fn)]() mutable {
-                last_result_.store(static_cast<int>(WarmResult::kNone), std::memory_order_release);
                 WarmResult result = WarmResult::kCompleted;
                 {
                     struct RunningGuard {
@@ -201,7 +212,11 @@ public:
                     }
                 }
                 last_result_.store(static_cast<int>(result), std::memory_order_release);
-                invoke_done_fn(done, result);
+                try {
+                    invoke_done_fn(done, result);
+                } catch (...) {
+                    // A completion callback must never escape the warmer thread (std::terminate).
+                }
             });
         } catch (...) {
             running_.store(false, std::memory_order_release);
@@ -217,9 +232,14 @@ public:
                      std::move(release_chunk_fn), nullptr);
     }
 
+    // Valid after wait()/wait_for() has joined the pass (or after !active() and the done callback
+    // has returned); reset to kNone before each thread launch above.
     WarmResult result() const noexcept {
         return static_cast<WarmResult>(last_result_.load(std::memory_order_acquire));
     }
+
+    // Test/diagnostic helper: true once stop() has requested cancellation of the current pass.
+    bool stop_requested() const noexcept { return stop_.load(std::memory_order_acquire); }
 
     // Signals any running warmer thread to exit and joins it. Idempotent and thread-safe.
     void stop() {
