@@ -23,6 +23,7 @@
 #include "prefill_slice.hpp"
 #include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
+#include "shared_prefix_disk_policy.hpp"
 #include "vision_pictures.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -734,6 +735,7 @@ struct CacheFlags {
     std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
     long long conv_cache_disk_mib = -1;   // --conversation-cache-disk-mib: -1 unset (defaults to 2048 when dir set)
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
+    int64_t shared_prefix_disk_min_delta_tokens = 0;  // --shared-prefix-disk-min-delta-tokens: 0 off (default)
     int coalesce_shared_prefix = 0;  // STRATA_COALESCE_SHARED_PREFIX: 0 off (default), 1 on
     int gpu_resident_slots = -1;     // --gpu-resident-slots / STRATA_POLY_GPU_RESIDENT_SLOTS (-1: auto, >=1: explicit)
 };
@@ -789,6 +791,7 @@ struct Session {
     std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
     long long conv_cache_disk_mib = 0;    // effective requested disk quota in MiB (0 = off)
     std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
+    strata::poly::SharedPrefixDiskThrottle shared_prefix_disk_throttle;  // request-thread throttle for the above
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
@@ -877,6 +880,10 @@ struct Session {
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
             kept.attach_auto_prefix_disk_path(done.at, done.tokens, done.path_utf8);
+            // A completed write is the durable baseline for the disk-save throttle.
+            if (shared_prefix_disk_throttle.enabled()) {
+                shared_prefix_disk_throttle.record_saved(done.binds, done.key, done.at);
+            }
         }
         for (const uint64_t id : shared_prefix_writer.take_completed_releases()) {
             engine.release_kv_cow_prefix(id);
@@ -962,6 +969,7 @@ struct Session {
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
+          shared_prefix_disk_throttle(f.shared_prefix_disk_min_delta_tokens),
           conv_disk_stopper{conv_disk_writer},
           shared_prefix_stopper(e, shared_prefix_writer),
           host_reclaim_guard(e, kept),
@@ -3233,12 +3241,7 @@ void load_conv_cache_dir(Session& ss) {
 }
 
 uint64_t prefix_file_key(uint64_t binds, const int32_t* tokens, int64_t at) {
-    strata::core::SessionHasher h(0x5052454649583031ull);   // "PREFIX01"
-    h.update(&binds, sizeof binds);
-    const uint64_t count = (uint64_t) at;
-    h.update(&count, sizeof count);
-    if (at > 0) h.update(tokens, (size_t) at * sizeof(int32_t));
-    return h.digest();
+    return strata::poly::shared_prefix_disk_prefix_key(binds, tokens, at);
 }
 
 std::string prefix_filename(uint64_t key) {
@@ -3539,12 +3542,34 @@ void save_shared_prefix_file(Session& ss, int64_t at, const std::vector<int32_t>
         std::error_code ec;
         fs::last_write_time(final_path, fs::file_time_type::clock::now(), ec);
         ss.kept.attach_auto_prefix_disk_path(at, ids, final_utf8);
+        if (ss.shared_prefix_disk_throttle.enabled()) {
+            ss.shared_prefix_disk_throttle.record_saved(binds, key, at);
+        }
         return;
     }
     if (pre == Writer::EnqueueResult::queue_full) {
         std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk save (%s): async writer queue full\n",
                      fname.c_str());
         return;
+    }
+
+    // --shared-prefix-disk-min-delta-tokens: skip a disk save (before snapshot capture and
+    // enqueue) when the last durable snapshot extends into this prefix and the growth is
+    // below the threshold.  Off by default; the original save path is untouched when off.
+    if (ss.shared_prefix_disk_throttle.enabled()) {
+        const strata::poly::SharedPrefixDiskThrottleDecision decision =
+            ss.shared_prefix_disk_throttle.decide(/*is_new_session=*/false, binds, ids.data(), at);
+        if (!decision.save) {
+            const strata::poly::SharedPrefixDiskBaseline& base = ss.shared_prefix_disk_throttle.baseline();
+            std::fprintf(stderr,
+                         "strata-poly: shared prefix cache: throttled disk save (%s, skipped_by_delta, "
+                         "%lld tokens, last_saved=%lld, delta=%lld < threshold=%lld, reason=%s)\n",
+                         fname.c_str(), (long long) at, (long long) base.tokens,
+                         (long long) decision.delta_tokens,
+                         (long long) ss.shared_prefix_disk_throttle.min_delta_tokens(),
+                         strata::poly::shared_prefix_disk_throttle_reason_name(decision.reason));
+            return;
+        }
     }
 
     Conversations<Engine>::PrefixDiskSnapshot snap;
@@ -3598,6 +3623,9 @@ void save_shared_prefix_file(Session& ss, int64_t at, const std::vector<int32_t>
         std::fprintf(stderr,
                      "strata-poly: shared prefix cache: queued async disk save (%lld tokens, %s, %llu MiB, enqueue %.2f ms)\n",
                      (long long) at, fname.c_str(), (unsigned long long) (total >> 20), ms_since(t0));
+    } else if (res == Writer::EnqueueResult::dedup_saved && ss.shared_prefix_disk_throttle.enabled()) {
+        // Raced with an identical completed write: the prefix is already durable.
+        ss.shared_prefix_disk_throttle.record_saved(binds, key, at);
     }
 }
 
@@ -3687,6 +3715,10 @@ void load_shared_prefix_dir(Session& ss) {
     if (indexed > 0) {
         std::fprintf(stderr, "strata-poly: shared prefix cache: indexed %d persisted prefix(es) from %s\n",
                      indexed, ss.shared_prefix_dir.c_str());
+    }
+    if (ss.shared_prefix_disk_throttle.enabled()) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: disk save throttle enabled (min_delta_tokens=%lld)\n",
+                     (long long) ss.shared_prefix_disk_throttle.min_delta_tokens());
     }
 }
 
@@ -9497,6 +9529,10 @@ void usage() {
                  "                         across single-seq and --batch requests (default 0 = off)\n"
                  "  --shared-prefix-dir DIR --serve: persistent disk cache directory for auto-captured shared prefixes\n"
                  "                         (requires --shared-prefix-mib > 0; lazy reload on restart; default off)\n"
+                 "  --shared-prefix-disk-min-delta-tokens N --serve: with --shared-prefix-dir, skip rewriting\n"
+                 "                         the disk snapshot while the current prefix extends the last saved\n"
+                 "                         one by fewer than N tokens (0 = off, default; e.g. 8192; a restart\n"
+                 "                         re-reads at most N-1 tokens from disk)\n"
                  "  --radix-prefix         --serve: opt-in dynamic Radix fork-point checkpointing, hot-node shared-prefix\n"
                  "                         promotion, and multi-breakpoint extra_marks honoring (--no-radix-prefix turns\n"
                  "                         it off; default off; STRATA_RADIX_PREFIX=0|1)\n"
@@ -10011,6 +10047,20 @@ int main(int argc, char** argv) {
             cache.o.auto_prefix_mib = x;
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
+        else if (a == "--shared-prefix-disk-min-delta-tokens") {
+            const char* raw = val();
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(raw, &end, 10);
+            if (errno != 0 || end == raw || *end != '\0' || x < 0 || x > (1LL << 24)) {
+                std::fprintf(stderr,
+                             "strata-poly: --shared-prefix-disk-min-delta-tokens %s: "
+                             "expected a non-negative integer token count\n",
+                             raw);
+                return 2;
+            }
+            cache.shared_prefix_disk_min_delta_tokens = x;
+        }
         else if (a == "--radix-prefix") cache.o.radix_prefix = true;
         else if (a == "--no-radix-prefix") cache.o.radix_prefix = false;
         else if (a == "--radix-fork-min") {
@@ -10612,6 +10662,10 @@ int main(int argc, char** argv) {
     }
     if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
         std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
+        return 2;
+    }
+    if (cache.shared_prefix_disk_min_delta_tokens > 0 && cache.shared_prefix_dir.empty()) {
+        std::fprintf(stderr, "strata-poly: --shared-prefix-disk-min-delta-tokens requires --shared-prefix-dir\n");
         return 2;
     }
     if (cache.conv_cache_dir.empty() && cache.o.disk_dir.empty() && cache.conv_cache_disk_mib > 0) {

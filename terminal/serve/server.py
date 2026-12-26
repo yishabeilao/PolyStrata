@@ -2073,6 +2073,9 @@ class ConvCacheLog:
     SP_CLEARED = re.compile(
         r"shared prefix cache: cleared (\d+) entries(?:, dehydrated (\d+) disk-backed entries)? \((\d+) MiB\)")
     SP_SKIPPED = re.compile(r"shared prefix cache: skipped disk (?:save|reload)")
+    SP_THROTTLED = re.compile(
+        r"shared prefix cache: throttled disk save \((\S+), skipped_by_delta, (\d+) tokens, "
+        r"last_saved=(\d+), delta=(\d+) < threshold=(\d+)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -2087,6 +2090,7 @@ class ConvCacheLog:
             "disk_files": 0, "disk_bytes": 0, "disk_parks": 0, "disk_restores": 0,
             "shared_prefix": {
                 "captured": 0, "indexed": 0, "disk_saves": 0, "disk_loads": 0, "disk_skips": 0,
+                "disk_throttled": 0,
                 "cleared": 0, "dehydrated": 0, "slots": 0, "bytes_mib": 0, "last_event": None, "last_tokens": None,
             },
         }
@@ -2165,6 +2169,12 @@ class ConvCacheLog:
                 if self.SP_SKIPPED.search(line):
                     sp["disk_skips"] += 1
                     sp["last_event"] = "skipped"
+                    continue
+                m = self.SP_THROTTLED.search(line)
+                if m:
+                    sp["disk_throttled"] += 1
+                    sp["last_throttled_tokens"] = int(m.group(2))
+                    continue
                 continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
@@ -9154,6 +9164,31 @@ def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int
     return 0
 
 
+def effective_shared_prefix_disk_min_delta_tokens(cfg: dict, args: list[str] | None = None) -> int:
+    """Resolved --shared-prefix-disk-min-delta-tokens threshold (0 = throttle off).  The top-level config key wins
+    over the flag; a missing key falls back to the flag in cfg["args"]/user_args, then to 0."""
+    if "shared_prefix_disk_min_delta_tokens" in cfg and cfg["shared_prefix_disk_min_delta_tokens"] is not None:
+        raw = cfg["shared_prefix_disk_min_delta_tokens"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or raw > (1 << 24):
+            raise ValueError(
+                f'"shared_prefix_disk_min_delta_tokens" must be a whole number from 0 to 16777216, not {raw!r}')
+        return raw
+    found, raw_arg = _arg_flag_value(_cfg_arg_tokens(cfg, args), "--shared-prefix-disk-min-delta-tokens")
+    if found:
+        if raw_arg is None:
+            raise ValueError('"--shared-prefix-disk-min-delta-tokens" requires a token count from 0 to 16777216')
+        try:
+            val = int(raw_arg)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f'"--shared-prefix-disk-min-delta-tokens" must be a whole number from 0 to 16777216, not {raw_arg!r}') from None
+        if val < 0 or val > (1 << 24):
+            raise ValueError(
+                f'"--shared-prefix-disk-min-delta-tokens" must be a whole number from 0 to 16777216, not {raw_arg!r}')
+        return val
+    return 0
+
+
 def _is_poly_binary(cfg: dict, exe: str) -> bool:
     return poly_engine(cfg) or Path(str(exe or "")).stem.lower() in ("strata-poly", "strata-glm")
 
@@ -9455,6 +9490,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        has_cfg_sp_min_delta = ("shared_prefix_disk_min_delta_tokens" in cfg
+                                and cfg["shared_prefix_disk_min_delta_tokens"] is not None)
+        sp_min_delta = effective_shared_prefix_disk_min_delta_tokens(cfg, args)
+        if sp_min_delta > 0 and not sp_dir:
+            raise ValueError("--shared-prefix-disk-min-delta-tokens requires --shared-prefix-dir")
+        if has_cfg_sp_min_delta:
+            args = _strip_arg_flag(args, "--shared-prefix-disk-min-delta-tokens")
+            if sp_min_delta > 0:
+                args += ["--shared-prefix-disk-min-delta-tokens", str(sp_min_delta)]
         has_cfg_radix = "radix_prefix" in cfg and cfg["radix_prefix"] is not None
         radix_on = effective_radix_prefix(cfg, args)
         if has_cfg_radix:
@@ -10544,6 +10588,7 @@ class Service:
         self.pin_cache_mib: int = 0
         self.shared_prefix_mib: int = 0
         self.shared_prefix_dir: str | None = None
+        self.shared_prefix_disk_min_delta_tokens: int = 0
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
@@ -20246,10 +20291,13 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         sp_cfg["shared_prefix_mib"] = over["shared_prefix_mib"]
     if "shared_prefix_dir" in over:
         sp_cfg["shared_prefix_dir"] = over["shared_prefix_dir"]
+    if "shared_prefix_disk_min_delta_tokens" in over:
+        sp_cfg["shared_prefix_disk_min_delta_tokens"] = over["shared_prefix_disk_min_delta_tokens"]
     if "radix_prefix" in over:
         sp_cfg["radix_prefix"] = over["radix_prefix"]
     sp_mib = effective_shared_prefix_mib(sp_cfg)
     sp_dir = configured_shared_prefix_dir(sp_cfg)
+    sp_min_delta = effective_shared_prefix_disk_min_delta_tokens(sp_cfg)
     radix_on = effective_radix_prefix(sp_cfg)
     if sp_dir and sp_mib <= 0:
         raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
@@ -20282,6 +20330,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "shared_prefix_mib": sp_mib,
         "shared_prefix_dir": sp_dir,
+        "shared_prefix_disk_min_delta_tokens": sp_min_delta,
         "radix_prefix": radix_on,
         "repeat_stop_tokens": rs,
         "reasoning_budget_configured": budget is not None,
@@ -20709,6 +20758,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--shared-prefix-dir", default=None, metavar="DIR",
                     help="opt-in directory for persistent shared-prefix KV cache across restarts "
                          "(requires --shared-prefix-mib > 0; also \"shared_prefix_dir\" in the config)")
+    ap.add_argument("--shared-prefix-disk-min-delta-tokens", type=int, default=None, metavar="N",
+                    help="opt-in: with --shared-prefix-dir, skip rewriting the shared-prefix disk snapshot "
+                         "while the prefix grows by fewer than N tokens (0 = off; a restart re-reads at most "
+                         "N-1 tokens; also \"shared_prefix_disk_min_delta_tokens\" in the config)")
     ap.add_argument("--radix-prefix", action="store_true", default=False,
                     help="opt-in strata-poly dynamic Radix fork-point checkpointing, hot-node prefix promotion, "
                          "and multi-breakpoint extra_marks (also \"radix_prefix\": true in the config; default off)")
@@ -20875,6 +20928,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not a.shared_prefix_dir.strip():
             ap.error("--shared-prefix-dir must be a non-empty directory path")
         cfg_overrides["shared_prefix_dir"] = a.shared_prefix_dir
+    if a.shared_prefix_disk_min_delta_tokens is not None:
+        if a.shared_prefix_disk_min_delta_tokens < 0 or a.shared_prefix_disk_min_delta_tokens > (1 << 24):
+            ap.error("--shared-prefix-disk-min-delta-tokens must be between 0 and 16777216")
+        cfg_overrides["shared_prefix_disk_min_delta_tokens"] = a.shared_prefix_disk_min_delta_tokens
     if a.radix_prefix:
         cfg_overrides["radix_prefix"] = True
     if a.prefill_cache_bias is not None:
@@ -20901,9 +20958,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         _sp_mib = effective_shared_prefix_mib(cfg)
         _sp_dir = configured_shared_prefix_dir(cfg)
+        _sp_min_delta = effective_shared_prefix_disk_min_delta_tokens(cfg)
         _ = effective_radix_prefix(cfg)
         if _sp_dir and _sp_mib <= 0:
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
+        if _sp_min_delta > 0 and not _sp_dir:
+            ap.error("--shared-prefix-disk-min-delta-tokens requires --shared-prefix-dir")
     except ValueError as e:
         ap.error(str(e))
     if a.config and not configured_pin_dir(cfg):
@@ -20987,6 +21047,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["shared_prefix_mib"] = a.shared_prefix_mib
     if a.shared_prefix_dir is not None:
         overrides["shared_prefix_dir"] = a.shared_prefix_dir
+    if a.shared_prefix_disk_min_delta_tokens is not None:
+        overrides["shared_prefix_disk_min_delta_tokens"] = a.shared_prefix_disk_min_delta_tokens
     if a.radix_prefix:
         overrides["radix_prefix"] = True
     if a.reasoning_budget_tokens is not None:

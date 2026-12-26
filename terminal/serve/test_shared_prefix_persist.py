@@ -182,6 +182,76 @@ class SharedPrefixPersistTests(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2, (bad_argv, err.getvalue()))
                 self.assertIn(expect, err.getvalue())
 
+    def test_disk_min_delta_tokens_config_and_cli(self):
+        base = {"exe": "strata-poly", "args": ["--model", "m.gguf"], "shared_prefix_mib": 256}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {**base, "shared_prefix_dir": d}
+            absd = os.path.abspath(d)
+            plain = engine_args(cfg)
+            self.assertEqual(plain, ["--model", "m.gguf", "--shared-prefix-mib", "256",
+                                     "--shared-prefix-dir", absd])
+            # Default/off (0 or absent) leaves the engine argv byte-identical: zero behavior change.
+            self.assertEqual(engine_args({**cfg, "shared_prefix_disk_min_delta_tokens": 0}), plain)
+            self.assertEqual(engine_args({**cfg, "shared_prefix_disk_min_delta_tokens": None}), plain)
+            # Opt-in forwards the flag after the shared-prefix flags.
+            self.assertEqual(engine_args({**cfg, "shared_prefix_disk_min_delta_tokens": 8192}),
+                             plain + ["--shared-prefix-disk-min-delta-tokens", "8192"])
+            # An args-file flag is preserved when the config key is absent.
+            args_flag = {**base, "args": ["--model", "m.gguf", "--shared-prefix-dir", d,
+                                          "--shared-prefix-disk-min-delta-tokens", "4096"]}
+            self.assertEqual(engine_args(args_flag),
+                             ["--model", "m.gguf", "--shared-prefix-dir", absd,
+                              "--shared-prefix-disk-min-delta-tokens", "4096",
+                              "--shared-prefix-mib", "256"])
+            # Config key wins over the args-file flag (0 clears it; a value replaces it once).
+            cleared = engine_args({**args_flag, "shared_prefix_disk_min_delta_tokens": 0})
+            self.assertNotIn("--shared-prefix-disk-min-delta-tokens", cleared)
+            self.assertIn("--shared-prefix-dir", cleared)
+            self.assertIn("256", cleared)
+            replaced = engine_args({**args_flag, "shared_prefix_disk_min_delta_tokens": 8192})
+            self.assertEqual(replaced.count("--shared-prefix-disk-min-delta-tokens"), 1)
+            self.assertEqual(replaced[-2:], ["--shared-prefix-disk-min-delta-tokens", "8192"])
+            # The threshold requires shared-prefix-dir, and bad values are rejected.
+            with self.assertRaisesRegex(ValueError, "shared-prefix-dir"):
+                engine_args({**base, "shared_prefix_disk_min_delta_tokens": 8192})
+            for bad in (-1, True, "8192", (1 << 24) + 1):
+                with self.assertRaises(ValueError):
+                    engine_args({**cfg, "shared_prefix_disk_min_delta_tokens": bad})
+            # model_settings exposes the resolved threshold (cfg key and overrides).
+            self.assertEqual(model_settings(cfg)["shared_prefix_disk_min_delta_tokens"], 0)
+            self.assertEqual(model_settings({**cfg, "shared_prefix_disk_min_delta_tokens": 8192})
+                             ["shared_prefix_disk_min_delta_tokens"], 8192)
+            st2 = model_settings(cfg, overrides={"shared_prefix_disk_min_delta_tokens": 4096})
+            self.assertEqual(st2["shared_prefix_disk_min_delta_tokens"], 4096)
+        # Non-poly engines are never given the option.
+        self.assertEqual(
+            engine_args({"exe": "strata", "args": ["--model", "m.gguf"], "shared_prefix_mib": 256,
+                         "shared_prefix_dir": "C:/tmp/sp", "shared_prefix_disk_min_delta_tokens": 8192}),
+            ["--model", "m.gguf"])
+
+    def test_disk_min_delta_tokens_cli_validation(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg_path = Path(d) / "cfg.json"
+            cfg_path.write_text(json.dumps({
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--shared-prefix-mib", "256", "--shared-prefix-dir", d],
+            }), encoding="utf-8")
+            for bad_argv, expect in (
+                (["--engine", "mock", "--shared-prefix-disk-min-delta-tokens", "8192"],
+                 "--shared-prefix-dir"),
+                (["--engine", "mock", "--shared-prefix-disk-min-delta-tokens", "-1"],
+                 "--shared-prefix-disk-min-delta-tokens"),
+                (["--engine", "mock", "--shared-prefix-disk-min-delta-tokens", "999999999"],
+                 "--shared-prefix-disk-min-delta-tokens"),
+                (["--engine", "mock", "--config", str(cfg_path), "--shared-prefix-mib", "0",
+                  "--shared-prefix-disk-min-delta-tokens", "8192"], "--shared-prefix-mib"),
+            ):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    server_main(bad_argv)
+                self.assertEqual(cm.exception.code, 2, (bad_argv, err.getvalue()))
+                self.assertIn(expect, err.getvalue())
+
     def test_conv_cache_log_tracks_shared_prefix_events_without_disturbing_parked(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "strata.log"
@@ -199,6 +269,7 @@ class SharedPrefixPersistTests(unittest.TestCase):
                     "strata-poly: shared prefix cache: captured 768 tokens (42 MiB); slots=3 bytes=84 MiB\n"
                     "strata-poly: shared prefix cache: saved 768 tokens to disk (prefix-02.bin, 42 MiB in 18 ms)\n"
                     "strata-poly: shared prefix cache: skipped disk save (prefix-03.bin): needs 42 MiB + 2048 MiB free floor, disk has 100 MiB\n"
+                    "strata-poly: shared prefix cache: throttled disk save (prefix-04.bin, skipped_by_delta, 2048 tokens, last_saved=1024, delta=1024 < threshold=8192, reason=delta_below_threshold)\n"
                     "strata-poly: shared prefix cache: cleared 1 entries, dehydrated 2 disk-backed entries (84 MiB)\n"
                 )
 
@@ -209,6 +280,7 @@ class SharedPrefixPersistTests(unittest.TestCase):
             self.assertEqual(sp["captured"], 1)
             self.assertEqual(sp["disk_saves"], 1)
             self.assertEqual(sp["disk_skips"], 1)
+            self.assertEqual(sp["disk_throttled"], 1)
             self.assertEqual(sp["cleared"], 1)
             self.assertEqual(sp["dehydrated"], 2)
             self.assertEqual(sp["slots"], 2)

@@ -34,6 +34,9 @@ EDITABLE = [
      "Max RAM in MiB held by in-flight async conversation disk writes (default 4096)"),
     ("conversation_cache_disk_min_tokens", "int>=0",
      "Minimum tokens before parking a conversation to disk (default 1024)"),
+    ("shared_prefix_disk_min_delta_tokens", "int>=0",
+     "With a shared_prefix_dir, skip rewriting the shared-prefix disk snapshot while the prefix grows by fewer "
+     "than this many tokens (0: off; e.g. 8192; a restart re-reads at most N-1 tokens)"),
     ("conversation_cache_prefault_mib", "int>=0",
      "Prefaulted host buffer pool in MiB for async conversation parking (0: off)"),
     ("fit_max_tokens", "bool", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),

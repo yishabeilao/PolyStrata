@@ -324,6 +324,8 @@ public:
 
     struct CompletedSave {
         int64_t at = 0;
+        uint64_t binds = 0;
+        uint64_t key = 0;
         std::vector<int32_t> tokens;
         std::string path_utf8;
     };
@@ -497,7 +499,8 @@ private:
                 }
                 if (saved_ok) {
                     saved_keys_.insert(job.key);
-                    completed_.push_back({job.at, std::move(job.payload.tokens), std::move(job.final_utf8)});
+                    completed_.push_back({job.at, job.key.binds, job.key.hash, std::move(job.payload.tokens),
+                                          std::move(job.final_utf8)});
                     if (was_verified) ++stats_.verified_skip;
                     else ++stats_.written;
                 } else {
