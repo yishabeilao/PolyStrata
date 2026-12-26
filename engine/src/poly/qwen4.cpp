@@ -6245,17 +6245,23 @@ void Qwen4::start_ple_warmer() {
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
     const size_t avail = host_ram_available();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
-    const size_t conv_cache = conversation_cache_ram_bytes();
-    // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
-    // holds the entire PLE table alongside pending cold routed experts, conversation cache, and >= 4 GiB headroom.
-    if (!should_warm_ple_table(avail, total, pending_cold, conv_cache)) return;
+    // The PLE table is a read-only file mapping warmed into OS standby: its pages use physical RAM
+    // and are reclaimable like file cache, so reserve only a small OS headroom rather than the full
+    // conversation-cache budget (not resident at load and spilled to disk under host RAM pressure).
+    constexpr size_t kPleWarmHeadroom = size_t(2) << 30;
+    if (const char* warm = std::getenv("STRATA_PLE_WARM"); warm && std::strcmp(warm, "0") == 0) return;
+    if (!should_warm_ple_table(avail, total, pending_cold, /*conversation_cache_bytes=*/0, kPleWarmHeadroom)) return;
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
 #if defined(_WIN32)
     // On Windows, release each warmed chunk from the active Working Set to the Standby List so
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
-    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
+    const bool started = ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
+    // Windows has no MADV_RANDOM equivalent, so a prompt that races the warmer faults random rows
+    // from disk with read-ahead amplification. Wait for the warm to finish before accepting prompts.
+    const char* wait = std::getenv("STRATA_PLE_WARM_WAIT");
+    if (started && (!wait || std::strcmp(wait, "0") != 0)) ple_warmer_.wait();
 #else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
     (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);

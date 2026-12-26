@@ -18006,7 +18006,7 @@ size_t Engine::cached_file_bytes() const {
     return n + (next_ ? next_->cached_file_bytes() : 0);
 }
 
-size_t Engine::host_ram_available() const { return ram_available(); }
+size_t Engine::host_ram_available() const { return ram_available_phys(); }
 
 uint64_t Engine::host_ram_total() const { return strata::platform::total_physical_memory(); }
 
