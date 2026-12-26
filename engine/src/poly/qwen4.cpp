@@ -6319,6 +6319,13 @@ void Qwen4::start_ple_warmer() {
             default:
                 break;
         }
+#if defined(_WIN32)
+        const PlePrefetchStats pvm = ple_prefetch_stats();
+        std::fprintf(stderr, "strata-poly: PLE warm prefetch: calls=%llu failures=%llu last_error=%lu\n",
+                     static_cast<unsigned long long>(pvm.calls),
+                     static_cast<unsigned long long>(pvm.failures),
+                     static_cast<unsigned long>(pvm.last_error));
+#endif
     };
     bool started = false;
 #if defined(_WIN32)
@@ -6326,6 +6333,7 @@ void Qwen4::start_ple_warmer() {
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
+    ple_prefetch_reset_counts();
     started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, release_chunk, on_done);
 #else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };

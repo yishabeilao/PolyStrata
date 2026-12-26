@@ -5,6 +5,7 @@
 #include <chrono>
 #include <stdexcept>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -490,6 +491,85 @@ void test_wait_for_callback_and_warm_state() {
     }
 }
 
+void test_windows_pvm_prefetch_control() {
+#if defined(_WIN32)
+    constexpr size_t kPg = 4096;
+    constexpr size_t kChunk = size_t(4) << 20;
+    const uintptr_t base = 0x20000000u;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(base);
+
+    // Full 4 MiB chunk remains exactly page-aligned.
+    const PlePageRange full = ple_prefetch_pages(p, kChunk, kPg);
+    CHECK(!full.empty());
+    CHECK(full.begin == base);
+    CHECK(full.end == base + kChunk);
+    CHECK(full.bytes() == kChunk);
+
+    // Non-page-aligned last chunk: only fully covered interior pages, never beyond p+n.
+    const size_t tail = kChunk - 123 * 1024 - 7;
+    const PlePageRange last = ple_prefetch_pages(p, tail, kPg);
+    CHECK(last.begin == base);
+    CHECK(last.end == base + (tail / kPg) * kPg);
+    CHECK(last.end <= base + tail);
+    CHECK((last.end % kPg) == 0);
+    CHECK((last.bytes() % kPg) == 0);
+
+    // Unaligned head and tail both shrink to whole interior pages.
+    const uint8_t* u = reinterpret_cast<const uint8_t*>(base + 77);
+    const PlePageRange inner = ple_prefetch_pages(u, 3 * kPg + 500, kPg);
+    CHECK(inner.begin == base + kPg);
+    CHECK(inner.end == base + 3 * kPg);
+
+    // Sub-page and near-overflow ranges yield empty (no PrefetchVirtualMemory call).
+    CHECK(ple_prefetch_pages(u, 64, kPg).empty());
+    CHECK(ple_prefetch_pages(reinterpret_cast<const uint8_t*>(std::numeric_limits<uintptr_t>::max() - 64),
+                             128, kPg).empty());
+
+    std::vector<uint8_t> buf(2 * kPg, 0);
+
+    // PVM off via STRATA_PLE_PVM=0: resolution disabled, no API calls counted.
+    _putenv_s("STRATA_PLE_PVM", "0");
+    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "");
+    ple_prefetch_reset_for_test();
+    ple_advise_willneed(buf.data(), buf.size());
+    PlePrefetchStats st = ple_prefetch_stats();
+    CHECK(!st.enabled);
+    CHECK(st.calls == 0);
+    CHECK(st.failures == 0);
+    CHECK(st.last_error == 0);
+
+    // Simulated call failure: each eligible range increments calls/failures and records error code.
+    _putenv_s("STRATA_PLE_PVM", "");
+    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "1");
+    ple_prefetch_reset_for_test();
+    ple_advise_willneed(buf.data(), buf.size());
+    st = ple_prefetch_stats();
+    CHECK(st.enabled);
+    CHECK(st.calls == 1);
+    CHECK(st.failures == 1);
+    CHECK(st.last_error == 87ul);
+    ple_advise_willneed(buf.data(), buf.size());
+    st = ple_prefetch_stats();
+    CHECK(st.calls == 2);
+    CHECK(st.failures == 2);
+
+    // Sub-page range is skipped before the API (no call, no failure).
+    ple_prefetch_reset_for_test();
+    ple_advise_willneed(reinterpret_cast<const uint8_t*>(0x20000040u), 64);
+    st = ple_prefetch_stats();
+    CHECK(st.enabled);
+    CHECK(st.calls == 0);
+    CHECK(st.failures == 0);
+
+    // Restore default env/state for any later test.
+    _putenv_s("STRATA_PLE_PVM", "");
+    _putenv_s("STRATA_TEST_PLE_PVM_FAIL", "");
+    ple_prefetch_reset_for_test();
+#else
+    (void) 0;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -499,6 +579,7 @@ int main() {
     test_mid_warm_stop_drop_race_and_restart();
     test_real_os_file_mmap_standby_release();
     test_wait_for_callback_and_warm_state();
+    test_windows_pvm_prefetch_control();
     if (g_failed) {
         std::fprintf(stderr, "poly_ple_warmer_test: %d failed\n", g_failed);
         return 1;
