@@ -1604,8 +1604,12 @@ protected:
     virtual void on_whole_window_graph_launch() { on_graph_launch(); }
     /// Optional hook called after load() finishes sizing expert caches, RAM expert budgets, cold LUTs and mirrors.
     virtual void on_loaded() {}
-    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
+    /// Host RAM available for new allocations in bytes (on Windows capped by commit availability;
+    /// cgroup-aware on Linux; 0 if unavailable).
     size_t host_ram_available() const;
+    /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable). For read-only
+    /// file-backed mappings that consume physical pages without committing memory.
+    size_t host_ram_available_phys() const;
     /// Total physical host RAM in bytes (0 if unavailable).
     uint64_t host_ram_total() const;
     /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).

@@ -19,7 +19,9 @@ inline size_t saturating_mul_sz(size_t a, size_t b) {
 
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
-// Minimum physical OS headroom preserved when background-warming Qwen4's mmap'd PLE table.
+// Default minimum physical OS headroom preserved when background-warming Qwen4's mmap'd PLE table.
+// Callers may pass a smaller explicit headroom for clean Standby-reclaimable pages (Qwen4 on Windows
+// passes a 2 GiB override; see start_ple_warmer).
 inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;

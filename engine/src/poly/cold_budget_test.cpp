@@ -291,6 +291,21 @@ void test_should_warm_ple_table() {
     CHECK(should_warm_ple_table(q4_ple + conv_1280 + 4 * GiB + 1, q4_ple, 0, conv_1280));
     CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), q4_ple, 0,
                                  std::numeric_limits<size_t>::max() - 1024));
+
+    // Windows PLE warm policy: explicit 2 GiB headroom for reclaimable Standby pages, no unallocated
+    // conversation-cache reservation. Cover avail<total, total=0, saturation and 2 GiB boundaries.
+    const size_t win_headroom = size_t(2) << 30;
+    CHECK(!should_warm_ple_table(q4_ple + win_headroom, q4_ple, 0, 0, win_headroom));
+    CHECK(should_warm_ple_table(q4_ple + win_headroom + 1, q4_ple, 0, 0, win_headroom));
+    CHECK(!should_warm_ple_table(q4_ple - 1, q4_ple, 0, 0, win_headroom));
+    CHECK(!should_warm_ple_table(0, q4_ple, 0, 0, win_headroom));
+    CHECK(!should_warm_ple_table(q4_ple + win_headroom, 0, 0, 0, win_headroom));
+    // Observed load availabilities: 16 GiB stress (14756 MiB) and 12 GiB stress (18455 MiB) warm;
+    // 24 GiB pressure (8200 MiB < 10986 MiB table) must skip.
+    CHECK(should_warm_ple_table(14756 * MiB, 10986 * MiB, 0, 0, win_headroom));
+    CHECK(!should_warm_ple_table(8200 * MiB, 10986 * MiB, 0, 0, win_headroom));
+    CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), q4_ple, 0, 0,
+                                 std::numeric_limits<size_t>::max() - 1024));
 }
 
 void test_pending_mapped_cold_lut_bytes() {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -168,6 +169,18 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (thread_.joinable()) thread_.join();
         running_.store(false, std::memory_order_release);
+    }
+
+    // Bounded wait: joins and returns true once the current warm pass has finished, or returns false
+    // when timeout_ms elapses while it is still running (the thread keeps running in the background).
+    bool wait_for(size_t timeout_ms) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (active()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        wait();
+        return true;
     }
 
     // Stops and joins any running warmer thread, then invokes drop_fn(base, total) if pages were

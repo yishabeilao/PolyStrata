@@ -763,6 +763,7 @@ private:
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, const void* xh_in = nullptr);
     void start_ple_warmer();
     void stop_ple_warmer();
+    void reset_ple_warm_state() noexcept;
     size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
@@ -962,6 +963,10 @@ private:
     bool ffn_xq_skipped_ = false;      // true when gr_read_after_write(hc_ffn) skipped Q8_1 quantization for moe_a10
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
+    const uint8_t* ple_warm_base_ = nullptr;   ///< mapping identity used for the current warm state
+    size_t ple_warm_total_ = 0;
+    bool ple_warm_in_progress_ = false;
+    bool ple_warm_complete_ = false;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 

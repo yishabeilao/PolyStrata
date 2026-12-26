@@ -905,6 +905,7 @@ void Qwen4::load_geometry() {
     }
 
     // Optional PLE (Per-Layer Embedding) n-gram engram
+    stop_ple_warmer();
     has_ple_ = false;
     ple_layer_ = -1;
     ple_direct_ = false;
@@ -6238,19 +6239,69 @@ void Qwen4::on_loaded() {
     if (has_ple_ && runs(ple_layer_) && !ple_reader_) start_ple_warmer();
 }
 
+void Qwen4::reset_ple_warm_state() noexcept {
+    ple_warm_base_ = nullptr;
+    ple_warm_total_ = 0;
+    ple_warm_in_progress_ = false;
+    ple_warm_complete_ = false;
+}
+
 void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
-        ple_warmer_.active())
+    if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0)
         return;
+    if (const char* warm = std::getenv("STRATA_PLE_WARM"); warm && std::strcmp(warm, "0") == 0) {
+        std::fprintf(stderr, "strata-poly: PLE warm skipped: disabled by STRATA_PLE_WARM=0\n");
+        return;
+    }
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
-    const size_t avail = host_ram_available();
+    const bool same_mapping = (ple_warm_base_ == ple_table_ && ple_warm_total_ == total);
+    if (same_mapping && (ple_warm_complete_ || ple_warm_in_progress_) && !ple_warmer_.active()) {
+        if (ple_warm_in_progress_) {  // finished in the background after an earlier timeout/deferred wait
+            ple_warmer_.wait();
+            ple_warm_in_progress_ = false;
+            ple_warm_complete_ = true;
+        }
+        std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
+                     (double) total / (double) (size_t(1) << 30));
+        return;
+    }
+    if (same_mapping && ple_warm_complete_) {
+        std::fprintf(stderr, "strata-poly: PLE warm skipped: table already warm (%.1f GiB)\n",
+                     (double) total / (double) (size_t(1) << 30));
+        return;
+    }
+    if (ple_warmer_.active()) {
+        std::fprintf(stderr, "strata-poly: PLE warm skipped: already running\n");
+        return;
+    }
+    if (!same_mapping && (ple_warm_in_progress_ || ple_warm_complete_)) {
+        ple_warmer_.wait();
+        reset_ple_warm_state();
+    }
     const size_t pending_cold = pending_cold_expert_ram_bytes();
-    // The PLE table is a read-only file mapping warmed into OS standby: its pages use physical RAM
-    // and are reclaimable like file cache, so reserve only a small OS headroom rather than the full
-    // conversation-cache budget (not resident at load and spilled to disk under host RAM pressure).
-    constexpr size_t kPleWarmHeadroom = size_t(2) << 30;
-    if (const char* warm = std::getenv("STRATA_PLE_WARM"); warm && std::strcmp(warm, "0") == 0) return;
-    if (!should_warm_ple_table(avail, total, pending_cold, /*conversation_cache_bytes=*/0, kPleWarmHeadroom)) return;
+#if defined(_WIN32)
+    const size_t avail = host_ram_available_phys();
+    // Warmed PLE pages are released to the Windows Standby list immediately (VirtualUnlock), so they
+    // behave like any clean file cache and are reclaimable under memory pressure. Reserve a smaller
+    // explicit headroom (2 GiB) than kPleWarmHeadroomBytes (4 GiB default), and do not reserve the
+    // not-yet-populated conversation-cache budget (spilled to disk under host RAM pressure).
+    constexpr size_t kPleWarmWindowsStandbyHeadroom = size_t(2) << 30;
+    const size_t conv_cache = 0;
+    const size_t headroom = kPleWarmWindowsStandbyHeadroom;
+#else
+    const size_t avail = host_ram_available();
+    const size_t conv_cache = conversation_cache_ram_bytes();
+    const size_t headroom = kPleWarmHeadroomBytes;
+#endif
+    const double gib = (double) (size_t(1) << 30);
+    if (!should_warm_ple_table(avail, total, pending_cold, conv_cache, headroom)) {
+        std::fprintf(stderr,
+                     "strata-poly: PLE warm skipped: insufficient headroom (avail %.1f GiB, table %.1f GiB, "
+                     "pending cold %.1f GiB, conv cache %.1f GiB, headroom %.1f GiB)\n",
+                     (double) avail / gib, (double) total / gib, (double) pending_cold / gib,
+                     (double) conv_cache / gib, (double) headroom / gib);
+        return;
+    }
     constexpr size_t kChunk = size_t(4) << 20;
     const size_t pg = ple_os_page_bytes();
 #if defined(_WIN32)
@@ -6258,36 +6309,93 @@ void Qwen4::start_ple_warmer() {
     // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
     auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
     const bool started = ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
+    if (!started) {
+        std::fprintf(stderr, "strata-poly: PLE warm skipped: warmer did not start\n");
+        return;
+    }
+    ple_warm_base_ = ple_table_;
+    ple_warm_total_ = total;
+    ple_warm_in_progress_ = true;
+    ple_warm_complete_ = false;
+    std::fprintf(stderr, "strata-poly: PLE warm started: %.1f GiB in %zu MiB chunks (avail %.1f GiB)\n",
+                 (double) total / gib, kChunk >> 20, (double) avail / gib);
     // Windows has no MADV_RANDOM equivalent, so a prompt that races the warmer faults random rows
-    // from disk with read-ahead amplification. Wait for the warm to finish before accepting prompts.
+    // from disk with read-ahead amplification. Wait for completion before accepting prompts, with a
+    // bounded timeout that falls back to continuing in the background.
     const char* wait = std::getenv("STRATA_PLE_WARM_WAIT");
-    if (started && (!wait || std::strcmp(wait, "0") != 0)) ple_warmer_.wait();
+    if (wait && std::strcmp(wait, "0") == 0) {
+        std::fprintf(stderr, "strata-poly: PLE warm continuing in background: STRATA_PLE_WARM_WAIT=0\n");
+        return;
+    }
+    size_t wait_ms = 30000;
+    if (const char* raw = std::getenv("STRATA_PLE_WARM_WAIT_MS")) {
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(raw, &end, 10);
+        if (end != raw && *end == '\0')
+            wait_ms = (size_t) v;
+        else
+            std::fprintf(stderr, "strata-poly: PLE warm wait timeout invalid '%s'; using %zu ms\n", raw, wait_ms);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool done = ple_warmer_.wait_for(wait_ms);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (done) {
+        ple_warm_in_progress_ = false;
+        ple_warm_complete_ = true;
+        std::fprintf(stderr, "strata-poly: PLE warm completed in %.0f ms\n", ms);
+    } else {
+        std::fprintf(stderr,
+                     "strata-poly: PLE warm still running after %.0f ms (timeout %zu ms); continuing in background\n",
+                     ms, wait_ms);
+    }
 #else
     auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
-    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
+    const bool started = ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
+    if (started) {
+        ple_warm_base_ = ple_table_;
+        ple_warm_total_ = total;
+        ple_warm_in_progress_ = true;
+        ple_warm_complete_ = false;
+        std::fprintf(stderr, "strata-poly: PLE warm started asynchronously: %.1f GiB\n", (double) total / gib);
+    }
 #endif
 }
 
 void Qwen4::stop_ple_warmer() {
+    const bool was_running = ple_warm_in_progress_;
     ple_warmer_.stop();
+    if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
+    reset_ple_warm_state();
 }
 
 size_t Qwen4::drop_ple_pages(size_t target_bytes) {
     if (target_bytes == 0 || !has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 ||
         ple_row_bytes_ == 0) {
+        const bool was_running = ple_warm_in_progress_;
         ple_warmer_.stop();
+        if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
+        reset_ple_warm_state();
         return 0;
     }
 #if defined(STRATA_GPU_METAL)
     if (d_ple_table_) {
+        const bool was_running = ple_warm_in_progress_;
         ple_warmer_.stop();
+        if (was_running) std::fprintf(stderr, "strata-poly: PLE warm cancelled\n");
+        reset_ple_warm_state();
         return 0;
     }
 #endif
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
     const bool force = (target_bytes == SIZE_MAX);
-    return ple_warmer_.drop_pages(ple_table_, total, force,
-                                  [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); });
+    const bool had_warm = ple_warm_in_progress_ || ple_warm_complete_;
+    const size_t dropped = ple_warmer_.drop_pages(
+        ple_table_, total, force, [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); });
+    if (had_warm)
+        std::fprintf(stderr, "strata-poly: PLE warm reset after page drop (%.1f MiB released)\n",
+                     (double) dropped / (double) (size_t(1) << 20));
+    reset_ple_warm_state();
+    return dropped;
 }
 
 size_t Qwen4::shrink_arch_host_ram(size_t target_bytes) {
